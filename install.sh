@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================================
-# Apex Panel v54 安装脚本（一键新建节点版）
+# Apex Panel v56 安装脚本（一键新建节点版）
 # 基础：官方 X-Panel install.sh 的免费版流程（xeefei/x-panel）
 # 改动说明（只改安装来源与版本锁定）：
 # 1. 面板版本固定为 v26.4.25，不再去 GitHub API 取最新版。
@@ -19,7 +19,7 @@
 # 7. 随包内置 tcpfit v0.5.9（本仓库 tcpfit.sh）：下载后按固定 SHA256
 # 校验，装到 /usr/local/x-ui/tcpfit.sh，菜单 26 离线调用，默认关闭其
 # 匿名运行计数。tcpfit 版本跟随本仓库发版更新，机器上不各自自更新。
-# 改版二进制来源不变，仍为本仓库 Release v54。
+# 改版二进制来源不变，仍为本仓库 Release v56。
 # 8. 菜单 27「Realm 中转」不再随包内置脚本（旧版内置的 EZrealm 已移除）：
 # 运行时直接从 realm-xwPF 官方仓库（zywe03/realm-xwPF）获取 xwPF.sh
 # 并运行，其自安装到 /usr/local/bin（pf 命令）。xwPF 的 realm 落盘
@@ -97,6 +97,17 @@
 # 自动同步，无需改 client-guard 配置。另：client_traffics.total 存的
 # 是限额 totalGB，不是累计用量，绝不要把它改成用量值，否则面板会把
 # 该客户端一直挂在「超量限速」名单里。
+# 21. v56 起流量记账改为按（客户端 × 入站）分行：client_traffics
+# 每（客户端, 入站）一行，面板与 Xray 之间以「客户端名 + 分隔符
+# + 入站 ID」编码身份对账，数据库与界面里仍是原名；同一客户端
+# 跨多个入站不再串账，各入站流量等于其名下客户端行之和（计数
+# 层每连接数十字节的帧头差与统计块抖动除外，与旧版基线相同）。
+# 旧库启动时自动迁移重建并补齐缺失行，幂等；历史流量保留在原
+# 归属行，新流量起分行。随包 client-guard 同步适配编码身份
+# （限速/禁用/恢复均按编码身份与 Xray 对接），并接管路由尾巴
+# 规则的维护（谷歌 IPv6 分流、国内/内网/BT 拦截恒排在限速规
+# 则之后）。二进制为 musl 静态构建（CGO_ENABLED=1），全舰队
+# 同一份。本脚本钉版自 v54 跳至 v56（v55 未单独发版）。
 # 5. 保留官方 config_after_install() 的设账号流程：
 # 选 y 依次设用户名、密码、面板端口、访问路径；
 # 选 n 且全新安装时打印随机账号密码路径，之后可用 x-ui
@@ -105,7 +116,7 @@
 # 若服务器开了防火墙，记得放行所建 Hysteria2 端口的 UDP。
 # 用法（与官方命令同格式，一行）：
 # bash <(curl -Ls https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/install.sh)
-# 注意：改版二进制放在本仓库的 Release v54 里，不会像临时文件链接那样过期。
+# 注意：改版二进制放在本仓库的 Release v56 里，不会像临时文件链接那样过期。
 # ==========================================================
 
 red='\033[0;31m'
@@ -119,13 +130,13 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v54/x-ui"
-MOD_BIN_SHA256="cba9fef18f9c4831f5dd82fa95307428e68eede3d54fb734f07766c2af7deae0"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v56/x-ui"
+MOD_BIN_SHA256="b9db14e222c9ba2016ea3907901a2aa9bfa54a369de58bfe4c972e56720a3a71"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v54/guard-bundle.tar.gz"
-GUARD_SHA256="d9cc7440569ea134ffe888441b746e99a8c8057963d87953662a23adbd384629"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v56/guard-bundle.tar.gz"
+GUARD_SHA256="6247766659056806a95bc8eac9e67097dc411f8081bf0a166258761948bad02c"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）
@@ -368,7 +379,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 Release v54 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 Release v56 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
