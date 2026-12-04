@@ -19,7 +19,7 @@
 # 7. 随包内置 tcpfit v0.5.9（本仓库 tcpfit.sh）：下载后按固定 SHA256
 # 校验，装到 /usr/local/x-ui/tcpfit.sh，菜单 26 离线调用，默认关闭其
 # 匿名运行计数。tcpfit 版本跟随本仓库发版更新，机器上不各自自更新。
-# 改版二进制来源不变，仍为本仓库 v59
+# 改版二进制来源不变，仍为本仓库 v59。
 # 8. 菜单 27「Realm 中转」不再随包内置脚本（旧版内置的 EZrealm 已移除）：
 # 运行时直接从 realm-xwPF 官方仓库（zywe03/realm-xwPF）获取 xwPF.sh
 # 并运行，其自安装到 /usr/local/bin（pf 命令）。xwPF 的 realm 落盘
