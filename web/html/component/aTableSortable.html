@@ -1,0 +1,440 @@
+{{define "component/sortableTableTrigger"}}
+<a-icon type="drag" class="sortable-icon" :style="{ cursor: 'move' }" @mouseup="mouseUpHandler" @mousedown="mouseDownHandler"
+  @click="clickHandler" />
+{{end}}
+
+{{define "component/aTableSortable"}}
+<script>
+  const DRAGGABLE_ROW_CLASS = 'draggable-row';
+  const findParentRowElement = (el) => {
+    if (!el || !el.tagName) {
+      return null;
+    } else if (el.classList.contains(DRAGGABLE_ROW_CLASS)) {
+      return el;
+    } else if (el.parentNode) {
+      return findParentRowElement(el.parentNode);
+    } else {
+      return null;
+    }
+  }
+  Vue.component('a-table-sortable', {
+    data() {
+      return {
+        sortingElementIndex: null,
+        newElementIndex: null,
+      };
+    },
+    props: {
+      'data-source': {
+        type: undefined,
+        required: false,
+      },
+      'customRow': {
+        type: undefined,
+        required: false,
+      },
+      // apex64-longpress: 是否开启“长按行任意位置拖动”（手机）。
+      // 只在客户端表上开（inbounds.html 传 true）；路由规则表
+      // 不传，保持原样，避免动到其他功能。
+      'long-press-drag': {
+        type: Boolean,
+        required: false,
+        default: false,
+      }
+    },
+    inheritAttrs: false,
+    provide() {
+      const sortable = {}
+      Object.defineProperty(sortable, "setSortableIndex", {
+        enumerable: true,
+        get: () => this.setCurrentSortableIndex,
+      });
+      Object.defineProperty(sortable, "resetSortableIndex", {
+        enumerable: true,
+        get: () => this.resetSortableIndex,
+      });
+      // apex63-touch: 触屏拖拽入口。HTML5 原生 DnD（dragstart/dragover/
+      // drop）在触屏上根本不触发，所以手机上拖拽一直是静默失败（不发
+      // 请求、不报错、不变序）。触屏改为：桌面手柄 touchstart 或手机
+      // 长按行（apex64-longpress，见 rowTouchStartHandler）开始，
+      // 手指移动时用 elementFromPoint 找目标行算新下标，松手发 onsort。
+      Object.defineProperty(sortable, "beginTouchSort", {
+        enumerable: true,
+        get: () => this.beginTouchSort,
+      });
+      return {
+        sortable,
+      }
+    },
+    beforeDestroy() {
+      this.removeTouchListeners();
+      this.cancelLongPress();
+    },
+    render: function (createElement) {
+      return createElement('a-table', {
+        class: {
+          'ant-table-is-sorting': this.isDragging(),
+          // apex64-longpress: 只在开启长按拖动的表上挂专用类，
+          // 配套的禁选中文案样式（见底部 style）不影响其他表。
+          'long-press-sort': this.longPressDrag,
+        },
+        props: {
+          ...this.$attrs,
+          'data-source': this.records,
+          customRow: (record, index) => this.customRowRender(record, index),
+        },
+        on: this.$listeners,
+        nativeOn: {
+          drop: (e) => this.dropHandler(e),
+        },
+        scopedSlots: this.$scopedSlots,
+        locale: { 
+          filterConfirm: `{{ i18n "confirm" }}`, 
+          filterReset: `{{ i18n "reset" }}`, 
+          emptyText: `{{ i18n "noData" }}` 
+        }
+      }, this.$slots.default,)
+    },
+    created() {
+      this.$memoSort = {};
+      // apex64-longpress: 长按待触发状态（定时器 + 起点 + 行下标）。
+      this.$longPress = { timer: null, startX: 0, startY: 0, index: null };
+    },
+    methods: {
+      isDragging() {
+        const currentIndex = this.sortingElementIndex;
+        return currentIndex !== null && currentIndex !== undefined;
+      },
+      resetSortableIndex(e, index) {
+        this.sortingElementIndex = null;
+        this.newElementIndex = null;
+        this.$memoSort = {};
+      },
+      setCurrentSortableIndex(e, index) {
+        this.sortingElementIndex = index;
+      },
+      dragStartHandler(e, index) {
+        if (!this.isDragging()) {
+          e.preventDefault();
+          return;
+        }
+        const hideDragImage = this.$el.cloneNode(true);
+        hideDragImage.id = "hideDragImage-hide";
+        hideDragImage.style.opacity = 0;
+        e.dataTransfer.setDragImage(hideDragImage, 0, 0);
+      },
+      dragStopHandler(e, index) {
+        const hideDragImage = document.getElementById('hideDragImage-hide');
+        if (hideDragImage) hideDragImage.remove();
+        this.resetSortableIndex(e, index);
+      },
+      dragOverHandler(e, index) {
+        if (!this.isDragging()) {
+          return;
+        }
+        e.preventDefault();
+        const currentIndex = this.sortingElementIndex;
+        if (index === currentIndex) {
+          this.newElementIndex = null;
+          return;
+        }
+        const row = findParentRowElement(e.target);
+        if (!row) {
+          return;
+        }
+        const rect = row.getBoundingClientRect();
+        const offsetTop = e.pageY - rect.top;
+        if (offsetTop < rect.height / 2) {
+          this.newElementIndex = Math.max(index - 1, 0);
+        } else {
+          this.newElementIndex = index;
+        }
+      },
+      dropHandler(e) {
+        if (this.isDragging()) {
+          this.$emit('onsort', this.sortingElementIndex, this.newElementIndex);
+        }
+      },
+      // apex63-touch: 触屏拖拽（与上面鼠标 DnD 逻辑对齐：同一套下标语义，
+      // 上半行 → max(index-1, 0)，下半行 → index；松手发 onsort）。
+      beginTouchSort(e, index) {
+        if (this.isDragging()) {
+          return;
+        }
+        this.sortingElementIndex = index;
+        this.newElementIndex = null;
+        document.addEventListener('touchmove', this.touchMoveHandler, { passive: false });
+        document.addEventListener('touchend', this.touchEndHandler, { passive: true });
+        document.addEventListener('touchcancel', this.touchCancelHandler, { passive: true });
+      },
+      removeTouchListeners() {
+        document.removeEventListener('touchmove', this.touchMoveHandler);
+        document.removeEventListener('touchend', this.touchEndHandler);
+        document.removeEventListener('touchcancel', this.touchCancelHandler);
+      },
+      touchMoveHandler(e) {
+        if (!this.isDragging()) {
+          return;
+        }
+        e.preventDefault();
+        const touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+        if (!touch) {
+          return;
+        }
+        const row = findParentRowElement(document.elementFromPoint(touch.clientX, touch.clientY));
+        if (!row) {
+          return;
+        }
+        const idxAttr = row.getAttribute('data-sort-index');
+        if (idxAttr === null || idxAttr === undefined) {
+          return;
+        }
+        const index = parseInt(idxAttr, 10);
+        if (isNaN(index)) {
+          return;
+        }
+        const currentIndex = this.sortingElementIndex;
+        if (index === currentIndex) {
+          this.newElementIndex = null;
+          return;
+        }
+        const rect = row.getBoundingClientRect();
+        const offsetTop = touch.clientY - rect.top;
+        if (offsetTop < rect.height / 2) {
+          this.newElementIndex = Math.max(index - 1, 0);
+        } else {
+          this.newElementIndex = index;
+        }
+      },
+      touchEndHandler(e) {
+        this.removeTouchListeners();
+        if (this.isDragging()) {
+          this.$emit('onsort', this.sortingElementIndex, this.newElementIndex);
+        }
+        this.resetSortableIndex(e);
+      },
+      touchCancelHandler(e) {
+        this.removeTouchListeners();
+        this.resetSortableIndex(e);
+      },
+      // apex64-longpress: 手机长按行任意位置拖动（约 400ms 后进入拖动）。
+      // 手柄列已去掉（占空间），行上空白/名字/备注等任意位置长按即可
+      // 拖，不用再抓小手柄。约束：
+      // - 行内可点元素（···菜单、信息按钮、开关、图标按钮等）不触发，
+      //   免得点菜单/开关时误拖；
+      // - 长按前手指滑动超过阈值就当页面滚动、取消长按，正常滚动不受
+      //   影响；只有进入拖动后才由 touchMoveHandler 锁定滚动；
+      // - 桌面端鼠标拖拽（手柄 mousedown + HTML5 DnD）保持原样。
+      isInteractiveTouchTarget(el) {
+        if (!el || !el.closest) {
+          return false;
+        }
+        return !!el.closest('button, a, input, select, textarea, i.anticon, .ant-switch, .ant-dropdown-trigger');
+      },
+      cancelLongPress() {
+        if (this.$longPress && this.$longPress.timer) {
+          clearTimeout(this.$longPress.timer);
+          this.$longPress.timer = null;
+        }
+        if (this.$longPress) {
+          this.$longPress.index = null;
+        }
+      },
+      rowTouchStartHandler(e, index) {
+        if (this.isDragging()) {
+          return;
+        }
+        const touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+        if (!touch || (e.touches && e.touches.length > 1)) {
+          return;
+        }
+        // 点在可点元素上（菜单、按钮、开关等）：不启动长按，照常点按。
+        if (this.isInteractiveTouchTarget(e.target)) {
+          return;
+        }
+        this.cancelLongPress();
+        this.$longPress.startX = touch.clientX;
+        this.$longPress.startY = touch.clientY;
+        this.$longPress.index = index;
+        this.$longPress.timer = setTimeout(() => {
+          this.$longPress.timer = null;
+          if (this.isDragging()) {
+            return;
+          }
+          // 轻震一下提示已进入拖动（不支持的设备静默跳过）。
+          if (navigator && navigator.vibrate) {
+            try { navigator.vibrate(15); } catch (err) { /* 忽略 */ }
+          }
+          this.beginTouchSort(null, index);
+        }, 400);
+      },
+      rowTouchMoveHandler(e, index) {
+        if (!this.$longPress || !this.$longPress.timer) {
+          return;
+        }
+        const touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+        if (!touch) {
+          return;
+        }
+        const dx = touch.clientX - this.$longPress.startX;
+        const dy = touch.clientY - this.$longPress.startY;
+        if (Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+          // 手指已滑动：当作页面滚动，取消长按（不 preventDefault，
+          // 滚动照常进行）。
+          this.cancelLongPress();
+        }
+      },
+      rowTouchEndHandler(e, index) {
+        // 只是点按/取消：清掉待触发的长按定时器。已进入拖动时由
+        // document 级 touchend/touchcancel 接管（发 onsort、复位）。
+        this.cancelLongPress();
+      },
+      customRowRender(record, index) {
+        const parentMethodResult = this.customRow?.(record, index) || {};
+        const newIndex = this.newElementIndex;
+        const currentIndex = this.sortingElementIndex;
+        return {
+          ...parentMethodResult,
+          attrs: {
+            ...(parentMethodResult?.attrs || {}),
+            draggable: true,
+            // apex63-touch: 触屏拖拽时用 elementFromPoint 找行，
+            // 靠这个属性把 DOM 行映射回它在当前页列表里的下标。
+            'data-sort-index': index,
+          },
+          on: {
+            ...(parentMethodResult?.on || {}),
+            dragstart: (e) => this.dragStartHandler(e, index),
+            dragend: (e) => this.dragStopHandler(e, index),
+            dragover: (e) => this.dragOverHandler(e, index),
+            // apex64-longpress: 行级触屏监听（只在开启长按拖动时挂）。
+            // touchstart 不 preventDefault，页面正常滚动；长按 400ms
+            // 后才进入拖动、由 document 级 touchmove 锁定滚动。
+            ...(this.longPressDrag ? {
+              touchstart: (e) => this.rowTouchStartHandler(e, index),
+              touchmove: (e) => this.rowTouchMoveHandler(e, index),
+              touchend: (e) => this.rowTouchEndHandler(e, index),
+              touchcancel: (e) => this.rowTouchEndHandler(e, index),
+            } : {}),
+          },
+          class: {
+            ...(parentMethodResult?.class || {}),
+            [DRAGGABLE_ROW_CLASS]: true,
+            ['dragging']: this.isDragging() ? (newIndex === null ? index === currentIndex : index === newIndex) : false,
+          },
+        };
+      }
+    },
+    computed: {
+      records() {
+        const newIndex = this.newElementIndex;
+        const currentIndex = this.sortingElementIndex;
+        if (!this.isDragging() || newIndex === null || currentIndex === newIndex) {
+          return this.dataSource;
+        }
+        if (this.$memoSort.newIndex === newIndex) {
+          return this.$memoSort.list;
+        }
+        let list = [...this.dataSource];
+        list.splice(newIndex, 0, list.splice(currentIndex, 1)[0]);
+        this.$memoSort = {
+          newIndex,
+          list,
+        };
+        return list;
+      }
+    }
+  });
+  Vue.component('a-table-sort-trigger', {
+    template: `{{template "component/sortableTableTrigger"}}`,
+    props: {
+      'item-index': {
+        type: undefined,
+        required: false
+      }
+    },
+    inject: ['sortable'],
+    // apex63-touch: 手柄的 touchstart 必须用 { passive: false } 挂，
+    // 否则 preventDefault 会被浏览器忽略、手指一动页面就滚动，拖拽
+    // 还没开始就被滚动抢走；Vue 模板里的 @touchstart.prevent 在
+    // 不同版本里 passive 行为不确定，这里直接挂原生监听最稳。
+    mounted() {
+      if (this.$el && this.$el.addEventListener) {
+        this.$el.addEventListener('touchstart', this.touchStartHandler, { passive: false });
+      }
+    },
+    beforeDestroy() {
+      if (this.$el && this.$el.removeEventListener) {
+        this.$el.removeEventListener('touchstart', this.touchStartHandler);
+      }
+    },
+    methods: {
+      mouseDownHandler(e) {
+        if (this.sortable) {
+          this.sortable.setSortableIndex(e, this.itemIndex);
+        }
+      },
+      mouseUpHandler(e) {
+        if (this.sortable) {
+          this.sortable.resetSortableIndex(e, this.itemIndex);
+        }
+      },
+      clickHandler(e) {
+        e.preventDefault();
+      },
+      touchStartHandler(e) {
+        // 拦住页面滚动和随后合成的 mouse 事件，只走触屏拖拽链路。
+        e.preventDefault();
+        if (this.sortable && this.sortable.beginTouchSort) {
+          this.sortable.beginTouchSort(e, this.itemIndex);
+        }
+      },
+    }
+  })
+</script>
+<style>
+  /* apex64-longpress: 手柄列已去掉（占空间），手机改成长按行任意
+     位置拖动。手柄图标（.sortable-icon）仍留在桌面端 actions 列与
+     路由规则表，touch-action: none 让从手柄起的手势不被浏览器当
+     作滚动接管。长按拖动的表（.long-press-sort）禁文本选中与系
+     统长按菜单，免得 400ms 长按时选词弹窗抢手势；只作用于开启
+     长按拖动的表，不影响路由规则表。 */
+  .sortable-icon {
+    touch-action: none;
+  }
+
+  .long-press-sort .draggable-row {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  .ant-table-is-sorting .draggable-row td {
+    background-color: #ffffff !important;
+  }
+
+  .dark .ant-table-is-sorting .draggable-row td {
+    background-color: var(--dark-color-surface-100) !important;
+  }
+
+  .ant-table-is-sorting .dragging td {
+    background-color: rgb(232 244 242) !important;
+    color: rgba(0, 0, 0, 0.3);
+  }
+
+  .dark .ant-table-is-sorting .dragging td {
+    background-color: var(--dark-color-table-hover) !important;
+    color: rgba(255, 255, 255, 0.3);
+  }
+
+  .ant-table-is-sorting .dragging {
+    opacity: 1;
+    box-shadow: 1px -2px 2px #008771;
+    transition: all 0.2s;
+  }
+
+  .ant-table-is-sorting .dragging .ant-table-row-index {
+    opacity: 0.3;
+  }
+</style>
+{{end}}

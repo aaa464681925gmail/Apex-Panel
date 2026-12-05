@@ -1,0 +1,597 @@
+{{ template "page/head_start" .}}
+<style>
+    @media (min-width: 769px) {
+        .ant-layout-content {
+            margin: 24px 16px;
+        }
+    }
+    @media (max-width: 768px) {
+        .ant-layout-content {
+            margin: 10px 10px;
+        }
+    }
+    .ant-card-body {
+        padding: 24px;
+    }
+    .realm-config-pre {
+        background: #f5f5f5;
+        border: 1px solid #e8e8e8;
+        border-radius: 4px;
+        padding: 12px;
+        max-height: 60vh;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+        font-size: 12px;
+        color: #262626;
+    }
+    /* Realm 状态卡按钮区：标签与按钮分行，按钮间 gap 拉开，手机两列、不误触 */
+    .realm-status-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 14px;
+    }
+    .realm-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+    }
+    .realm-actions .ant-btn {
+        min-height: 40px;
+        padding: 0 18px;
+        font-size: 14px;
+    }
+    @media (max-width: 767px) {
+        .realm-actions {
+            gap: 10px;
+        }
+        .realm-actions .ant-btn {
+            flex: 1 1 calc(50% - 5px);
+            max-width: calc(50% - 5px);
+            min-height: 44px;
+            padding: 0 8px;
+        }
+        .realm-actions .ant-btn.realm-action-full {
+            flex: 1 1 100%;
+            max-width: 100%;
+        }
+    }
+    /* apex63-config-modal: 深色模式下 JSON 文本须可读。旧选择器 .dark-theme 从不存在
+       （主题类是 body.dark / #app.dark，currentTheme 只返回 'dark'/'light'），
+       深色下浅色文字继承到浅灰底上就是“白底白字”；弹窗是传送到 body 下的节点，
+       所以用 body.dark/.dark 才能命中。max-height 改 60vh，随视口走、不留大空框。 */
+    body.dark .realm-config-pre,
+    .dark .realm-config-pre {
+        background: var(--dark-color-surface-100, #1f1f1f);
+        border-color: var(--dark-color-stroke, #333);
+        color: var(--dark-color-text-primary, #ddd);
+    }
+</style>
+{{ template "page/head_end" .}}
+
+{{ template "page/body_start" .}}
+<a-layout id="app" v-cloak :class="themeSwitcher.currentTheme">
+    <a-sidebar></a-sidebar>
+
+    <a-layout id="content-layout">
+        <a-layout-content>
+            <a-spin :spinning="loading" tip="加载中...">
+                <transition name="list" appear>
+                    <a-row :gutter="[isMobile ? 8 : 16, isMobile ? 0 : 12]">
+                        <a-col>
+                            <a-card hoverable title="Realm 转发服务状态">
+                                <a-row>
+                                    <a-col :span="24">
+                                        <div class="realm-status-tags">
+                                            <a-tag :color="status.installed ? 'green' : 'red'">
+                                                [[ status.installed ? '已安装 ' + (status.version || '') : '未安装' ]]
+                                            </a-tag>
+                                            <a-tag :color="status.running ? 'green' : 'default'">
+                                                [[ status.running ? '运行中' : '未运行' ]]
+                                            </a-tag>
+                                            <a-tag color="blue">规则：[[ status.ruleCount ]] 条（已启用 [[ status.enabledCount ]] 条）</a-tag>
+                                        </div>
+                                        <div class="realm-actions">
+                                            <a-button v-if="!status.installed" type="primary" icon="download" @click="installRealm" :loading="installing" class="realm-action-full">
+                                                一键安装 Realm
+                                            </a-button>
+                                            <a-button v-if="status.installed" type="primary" icon="play-circle" @click="startRealm" :disabled="status.running">
+                                                启动
+                                            </a-button>
+                                            <a-button v-if="status.installed" icon="pause-circle" @click="stopRealm" :disabled="!status.running">
+                                                停止
+                                            </a-button>
+                                            <a-button v-if="status.installed" icon="reload" @click="restartRealm">
+                                                重启
+                                            </a-button>
+                                            <a-button v-if="status.installed" icon="cloud-download" @click="updateRealm" :loading="updating">
+                                                更新
+                                            </a-button>
+                                            <a-button v-if="status.installed" icon="file-text" @click="showConfig">
+                                                查看配置
+                                            </a-button>
+                                            <a-button v-if="status.installed" type="danger" icon="delete" @click="uninstallRealm">
+                                                卸载
+                                            </a-button>
+                                            <a-button type="default" icon="reload" @click="getList">
+                                                刷新
+                                            </a-button>
+                                        </div>
+                                        <div style="margin-top: 15px; color: #666;">
+                                            <a-icon type="info-circle"></a-icon>
+                                            说明：Realm 是 TCP/UDP 端口转发工具，本机监听端口收到的数据会原样转发到目标地址。
+                                            规则变更后自动重写配置并重启 Realm 生效。传输方式选 WS/TLS/WSS 时为双端隧道模式，
+                                            落地端也须装 Realm 且用同一组传输参数，否则无法解密。本页只做转发，不统计流量、不做限速。
+                                        </div>
+                                    </a-col>
+                                </a-row>
+                            </a-card>
+
+                            <a-card hoverable title="转发规则" style="margin-top: 16px;">
+                                <a-row>
+                                    <a-col :span="24">
+                                        <a-space :size="15">
+                                            <a-button type="primary" @click="openAddModal">
+                                                <a-icon type="plus"></a-icon> 添加转发规则
+                                            </a-button>
+                                            <a-button v-if="status.installed" icon="export" @click="exportNodes" :loading="exporting">
+                                                一键导出转发节点
+                                            </a-button>
+                                        </a-space>
+                                    </a-col>
+                                </a-row>
+
+                                <a-table :columns="columns" :data-source="rules" :row-key="record => record.ID" :pagination="pagination" @change="handleTableChange" :scroll="isMobile ? { x: 'max-content' } : {}" style="margin-top: 20px">
+                                    <template slot="source" slot-scope="text, record">
+                                        <a-tag v-if="record.managed" color="green">托管</a-tag>
+                                        <a-tag v-else color="orange">未托管</a-tag>
+                                    </template>
+                                    <template slot="protocol" slot-scope="text, record">
+                                        [[ protocolLabel(record.protocol) ]]
+                                    </template>
+                                    <template slot="transport" slot-scope="text, record">
+                                        [[ transportLabel(record.transport) ]]
+                                    </template>
+                                    <template slot="enable" slot-scope="text, record">
+                                        <a-switch :checked="record.enable" @change="checked => toggleRule(record, checked)" />
+                                    </template>
+                                    <template slot="action" slot-scope="text, record">
+                                        <a-space>
+                                            <a-button type="default" size="small" icon="copy" @click="copyRuleNode(record)">复制节点</a-button>
+                                            <a-button type="default" size="small" icon="edit" @click="openEditModal(record)">编辑</a-button>
+                                            <a-button type="danger" size="small" icon="delete" @click="deleteRule(record)">删除</a-button>
+                                        </a-space>
+                                    </template>
+                                </a-table>
+                            </a-card>
+                        </a-col>
+                    </a-row>
+                </transition>
+            </a-spin>
+        </a-layout-content>
+    </a-layout>
+
+    <a-modal v-model="visible" :title="editing ? '编辑转发规则' : '添加转发规则'" @ok="submitRule" :confirm-loading="modalLoading">
+        <a-form :model="form" :label-col="{ span: 6 }" :wrapper-col="{ span: 16 }">
+            <a-form-item label="备注名称">
+                <a-input v-model="form.remark" placeholder="例如：香港中转-443"></a-input>
+            </a-form-item>
+            <a-form-item label="监听 IP">
+                <a-input v-model="form.listenIp" placeholder="0.0.0.0（留空默认 0.0.0.0）"></a-input>
+            </a-form-item>
+            <a-form-item label="监听端口">
+                <a-input-number v-model="form.listenPort" :min="1" :max="65535" style="width: 100%;" placeholder="例如：5000"></a-input-number>
+            </a-form-item>
+            <a-form-item label="目标地址">
+                <a-input v-model="form.remoteHost" placeholder="目标 IP 或域名，例如：1.2.3.4"></a-input>
+            </a-form-item>
+            <a-form-item label="目标端口">
+                <a-input-number v-model="form.remotePort" :min="1" :max="65535" style="width: 100%;" placeholder="例如：443"></a-input-number>
+            </a-form-item>
+            <a-form-item label="目标节点链接">
+                <a-input v-model="form.nodeLink" @input="onNodeLinkInput" placeholder="可选：粘贴转发目标本身的 vless 链接（自动填目标地址/端口），用于一键导出转发节点"></a-input>
+            </a-form-item>
+            <a-form-item label="协议">
+                <a-select v-model="form.protocol" style="width: 100%;">
+                    <a-select-option value="both">双栈（TCP+UDP）</a-select-option>
+                    <a-select-option value="tcp">纯 TCP</a-select-option>
+                    <a-select-option value="udp">纯 UDP</a-select-option>
+                </a-select>
+            </a-form-item>
+            <a-form-item label="传输方式">
+                <a-select v-model="form.transport" style="width: 100%;">
+                    <a-select-option value="plain">直连</a-select-option>
+                    <a-select-option value="ws">WS</a-select-option>
+                    <a-select-option value="tls">TLS</a-select-option>
+                    <a-select-option value="wss">WSS</a-select-option>
+                </a-select>
+                <span style="font-size: 12px; color: #888;">WS/TLS/WSS 为双端隧道，落地端 Realm 须用同一组参数</span>
+            </a-form-item>
+            <a-form-item v-if="form.transport === 'tls' || form.transport === 'wss'" label="SNI 域名">
+                <a-input v-model="form.sni" placeholder="例如：example.com"></a-input>
+            </a-form-item>
+            <a-form-item v-if="form.transport === 'ws' || form.transport === 'wss'" label="WS Host">
+                <a-input v-model="form.wsHost" placeholder="例如：example.com"></a-input>
+            </a-form-item>
+            <a-form-item v-if="form.transport === 'ws' || form.transport === 'wss'" label="WS 路径">
+                <a-input v-model="form.wsPath" placeholder="/（默认 /）"></a-input>
+            </a-form-item>
+            <a-form-item v-if="form.transport === 'tls' || form.transport === 'wss'" label="跳过证书校验">
+                <a-switch v-model="form.insecure"></a-switch>
+                <span style="font-size: 12px; color: #888; margin-left: 8px;">落地端自签证书时开启</span>
+            </a-form-item>
+        </a-form>
+    </a-modal>
+
+    <a-modal v-model="configVisible" title="Realm 配置文件（realm.json）" :footer="null" width="720px">
+        <div class="realm-config-pre">[[ configText ]]</div>
+    </a-modal>
+
+</a-layout>
+
+{{template "page/body_scripts" .}}
+{{template "component/aSidebar" .}}
+{{template "component/aThemeSwitch" .}}
+
+<script>
+    const app = new Vue({
+        delimiters: ['[[', ']]'],
+        el: '#app',
+        mixins: [MediaQueryMixin],
+        data: {
+            loading: false,
+            installing: false,
+            updating: false,
+            exporting: false,
+            modalLoading: false,
+            visible: false,
+            configVisible: false,
+            editing: false,
+            adopting: false,
+            oldListen: '',
+            currentPage: 1,
+            paginationConfig: {
+                pageSize: 10,
+                showSizeChanger: false,
+                hideOnSinglePage: true,
+            },
+            status: {
+                installed: false,
+                running: false,
+                version: '',
+                ruleCount: 0,
+                enabledCount: 0
+            },
+            rules: [],
+            configText: '',
+            form: {
+                ID: 0,
+                remark: '',
+                listenIp: '0.0.0.0',
+                listenPort: null,
+                remoteHost: '',
+                remotePort: null,
+                nodeLink: '',
+                protocol: 'both',
+                transport: 'plain',
+                sni: '',
+                wsHost: '',
+                wsPath: '/',
+                insecure: true,
+                enable: true
+            },
+            columns: [
+                { title: 'ID', key: 'ID', customRender: (text, record) => record.managed ? record.ID : '—', width: 70 },
+                { title: '备注', dataIndex: 'remark', key: 'remark' },
+                { title: '监听', key: 'listen', customRender: (text, record) => record.listen || (record.listenIp + ':' + record.listenPort) },
+                { title: '目标', key: 'remote', customRender: (text, record) => record.remote || (record.remoteHost + ':' + record.remotePort) },
+                { title: '来源', key: 'source', scopedSlots: { customRender: 'source' }, width: 90 },
+                { title: '协议', key: 'protocol', scopedSlots: { customRender: 'protocol' }, width: 110 },
+                { title: '传输', key: 'transport', scopedSlots: { customRender: 'transport' }, width: 90 },
+                { title: '启用', key: 'enable', scopedSlots: { customRender: 'enable' }, width: 90 },
+                { title: '操作', key: 'action', scopedSlots: { customRender: 'action' }, width: 260 }
+            ]
+        },
+
+        computed: {
+            pagination() {
+                return {...this.paginationConfig, current: this.currentPage, total: this.rules.length};
+            },
+        },
+
+        methods: {
+            handleTableChange(pagination) {
+                this.currentPage = pagination.current;
+            },
+
+            protocolLabel(protocol) {
+                if (protocol === 'tcp') return '纯 TCP';
+                if (protocol === 'udp') return '纯 UDP';
+                return '双栈';
+            },
+
+            transportLabel(transport) {
+                if (transport === 'ws') return 'WS';
+                if (transport === 'tls') return 'TLS';
+                if (transport === 'wss') return 'WSS';
+                return '直连';
+            },
+
+            async getList() {
+                this.loading = true;
+                const msg = await HttpUtil.get('/panel/api/realm/list');
+                this.loading = false;
+                if (msg.success && msg.obj) {
+                    this.status = msg.obj.status || this.status;
+                    this.rules = msg.obj.rules || [];
+                }
+            },
+
+            resetForm() {
+                this.form = {
+                    ID: 0,
+                    remark: '',
+                    listenIp: '0.0.0.0',
+                    listenPort: null,
+                    remoteHost: '',
+                    remotePort: null,
+                    nodeLink: '',
+                    protocol: 'both',
+                    transport: 'plain',
+                    sni: '',
+                    wsHost: '',
+                    wsPath: '/',
+                    insecure: true,
+                    enable: true
+                };
+            },
+
+            openAddModal() {
+                this.editing = false;
+                this.adopting = false;
+                this.oldListen = '';
+                this.resetForm();
+                this.visible = true;
+            },
+
+            openEditModal(record) {
+                this.editing = true;
+                this.adopting = !record.managed;
+                this.oldListen = record.listen || '';
+                this.form = {
+                    ID: record.ID,
+                    remark: record.remark,
+                    listenIp: record.listenIp,
+                    listenPort: record.listenPort,
+                    remoteHost: record.remoteHost,
+                    remotePort: record.remotePort,
+                    nodeLink: record.nodeLink || '',
+                    protocol: record.protocol || 'both',
+                    transport: record.transport || 'plain',
+                    sni: record.sni || '',
+                    wsHost: record.wsHost || '',
+                    wsPath: record.wsPath || '/',
+                    insecure: record.insecure !== false,
+                    enable: record.enable !== false
+                };
+                this.visible = true;
+            },
+
+            // 粘贴目标节点链接后自动解析服务器地址和端口，填进目标地址/端口栏；
+            // 链接无效就别动、不报错；自动填好后用户仍可手动改。
+            onNodeLinkInput() {
+                const link = (this.form.nodeLink || '').trim();
+                if (!link) return;
+                try {
+                    if (link.startsWith('vmess://')) {
+                        const b64 = link.slice('vmess://'.length).split('#')[0].split('?')[0];
+                        const json = JSON.parse(atob(b64.replace(/-/g, '+').replace(/_/g, '/')));
+                        if (json && json.add) this.form.remoteHost = json.add;
+                        if (json && json.port) {
+                            const p = parseInt(json.port, 10);
+                            if (p > 0 && p <= 65535) this.form.remotePort = p;
+                        }
+                        return;
+                    }
+                    if (!link.startsWith('vless://') && !link.startsWith('trojan://') && !link.startsWith('ss://')) return;
+                    const u = new URL(link);
+                    if (u.hostname) this.form.remoteHost = u.hostname;
+                    if (u.port) {
+                        const p = parseInt(u.port, 10);
+                        if (p > 0 && p <= 65535) this.form.remotePort = p;
+                    }
+                } catch (e) {
+                    // 链接无效就别动、不报错
+                }
+            },
+
+            async submitRule() {
+                this.modalLoading = true;
+                let url = '/panel/api/realm/add';
+                let body = this.form;
+                if (this.editing) {
+                    if (this.adopting) {
+                        // 未托管规则：先收编入库（变托管），再按正常流程更新
+                        url = '/panel/api/realm/adopt';
+                        body = Object.assign({}, this.form, { oldListen: this.oldListen });
+                    } else {
+                        url = '/panel/api/realm/update';
+                    }
+                }
+                const msg = await HttpUtil.post(url, body);
+                this.modalLoading = false;
+                if (msg.success) {
+                    this.visible = false;
+                    this.getList();
+                }
+            },
+
+            deleteRule(record) {
+                const self = this;
+                this.$confirm({
+                    title: '确认删除',
+                    content: '确定删除转发规则「' + (record.remark || record.listenPort) + '」吗？删除后立即生效。',
+                    okText: '删除',
+                    okType: 'danger',
+                    cancelText: '取消',
+                    onOk() {
+                        if (record.managed) {
+                            HttpUtil.post('/panel/api/realm/del', { id: record.ID }).then(msg => {
+                                if (msg.success) self.getList();
+                            });
+                        } else {
+                            // 未托管规则：按监听地址从配置文件里删
+                            HttpUtil.post('/panel/api/realm/delUnmanaged', { listen: record.listen }).then(msg => {
+                                if (msg.success) self.getList();
+                            });
+                        }
+                    }
+                });
+            },
+
+            async toggleRule(record, checked) {
+                const msg = await HttpUtil.post('/panel/api/realm/toggle', { id: record.ID, enable: checked });
+                if (msg.success) {
+                    this.getList();
+                } else {
+                    record.enable = !checked;
+                }
+            },
+
+            async installRealm() {
+                this.installing = true;
+                const msg = await HttpUtil.post('/panel/api/realm/install', {});
+                this.installing = false;
+                if (msg.success) {
+                    this.getList();
+                }
+            },
+
+            async updateRealm() {
+                this.updating = true;
+                const msg = await HttpUtil.post('/panel/api/realm/updateRealm', {});
+                this.updating = false;
+                if (msg.success) {
+                    this.getList();
+                }
+            },
+
+            async exportNodes() {
+                this.exporting = true;
+                const msg = await HttpUtil.get('/panel/api/realm/exportNodes');
+                this.exporting = false;
+                if (!msg.success) return;
+                const obj = msg.obj || {};
+                const links = obj.links || [];
+                const skipped = obj.skipped || [];
+                if (!links.length) {
+                    this.$message.warning('暂无可导出的节点（请先给规则关联目标节点链接）');
+                    return;
+                }
+                const text = links.map(l => l.link).join('\n');
+                const done = () => {
+                    let tip = '已复制 ' + links.length + ' 条';
+                    if (skipped.length) {
+                        tip += '，跳过 ' + skipped.length + ' 条（未关联目标节点链接）：' + skipped.map(s => s.listen).join('、');
+                    }
+                    this.$message.success(tip);
+                };
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(done).catch(() => this.fallbackCopy(text, done));
+                } else {
+                    this.fallbackCopy(text, done);
+                }
+            },
+
+            async copyRuleNode(record) {
+                let url = '/panel/api/realm/exportNode?';
+                if (record.managed && record.ID) {
+                    url += 'id=' + record.ID;
+                } else if (record.listen) {
+                    url += 'listen=' + encodeURIComponent(record.listen);
+                } else {
+                    this.$message.error('未关联目标节点链接');
+                    return;
+                }
+                const msg = await HttpUtil.get(url);
+                if (!msg.success) return;
+                const link = (msg.obj && msg.obj.link) || '';
+                if (!link) {
+                    this.$message.error('未关联目标节点链接');
+                    return;
+                }
+                this.copyTextToClipboard(link);
+            },
+
+            copyTextToClipboard(text) {
+                const done = () => { this.$message.success('已复制'); };
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(done).catch(() => this.fallbackCopy(text, done));
+                } else {
+                    this.fallbackCopy(text, done);
+                }
+            },
+
+            fallbackCopy(text, done) {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                try {
+                    document.execCommand('copy');
+                    done();
+                } catch (e) {
+                    this.$message.error('复制失败，请手动选择复制');
+                }
+                document.body.removeChild(ta);
+            },
+
+            uninstallRealm() {
+                const self = this;
+                this.$confirm({
+                    title: '确认卸载',
+                    content: '确定卸载 Realm 吗？将停止服务并删除二进制与配置文件，转发规则保留在数据库里。',
+                    okText: '卸载',
+                    okType: 'danger',
+                    cancelText: '取消',
+                    onOk() {
+                        HttpUtil.post('/panel/api/realm/uninstall', {}).then(msg => {
+                            if (msg.success) self.getList();
+                        });
+                    }
+                });
+            },
+
+            async startRealm() {
+                const msg = await HttpUtil.post('/panel/api/realm/start', {});
+                if (msg.success) this.getList();
+            },
+
+            async stopRealm() {
+                const msg = await HttpUtil.post('/panel/api/realm/stop', {});
+                if (msg.success) this.getList();
+            },
+
+            async restartRealm() {
+                const msg = await HttpUtil.post('/panel/api/realm/restart', {});
+                if (msg.success) this.getList();
+            },
+
+            async showConfig() {
+                const msg = await HttpUtil.get('/panel/api/realm/config');
+                if (msg.success && msg.obj) {
+                    this.configText = msg.obj.config || '';
+                    this.configVisible = true;
+                }
+            },
+        },
+
+        mounted() {
+            this.getList();
+        }
+    });
+</script>
+{{ template "page/body_end" .}}

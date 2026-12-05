@@ -1,0 +1,161 @@
+{{define "form/streamSettings"}}
+<!-- select stream network -->
+<a-form :colon="false" :label-col="{ md: {span:8} }"
+    :wrapper-col="{ md: {span:14} }">
+    <a-form-item label='{{ i18n "transmission" }}'>
+        <a-select v-model="inbound.stream.network" :style="{ width: '75%' }"
+            @change="streamNetworkChange"
+            :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option value="tcp">TCP (RAW)</a-select-option>
+            <a-select-option value="kcp">mKCP</a-select-option>
+            <a-select-option value="ws">WebSocket</a-select-option>
+            <a-select-option value="grpc">gRPC</a-select-option>
+            <a-select-option value="httpupgrade">HTTPUpgrade</a-select-option>
+            <a-select-option value="xhttp">XHTTP</a-select-option>
+            <!-- v13: HY2 inbounds store network='hysteria'. Without this
+                 option the edit form's select has no matching value, so it
+                 renders blank for HY2 and streamNetworkChange can reset
+                 security away from tls on any interaction. -->
+            <a-select-option value="hysteria">Hysteria2</a-select-option>
+        </a-select>
+    </a-form-item>
+</a-form>
+
+<!-- tcp -->
+<template v-if="inbound.stream.network === 'tcp'">
+    {{template "form/streamTCP"}}
+</template>
+
+<!-- kcp -->
+<template v-if="inbound.stream.network === 'kcp'">
+    {{template "form/streamKCP"}}
+</template>
+
+<!-- ws -->
+<template v-if="inbound.stream.network === 'ws'">
+    {{template "form/streamWS"}}
+</template>
+
+<!-- grpc -->
+<template v-if="inbound.stream.network === 'grpc'">
+    {{template "form/streamGRPC"}}
+</template>
+
+<!-- httpupgrade -->
+<template v-if="inbound.stream.network === 'httpupgrade'">
+    {{template "form/streamHTTPUpgrade"}}
+</template>
+
+<!-- xhttp -->
+<template v-if="inbound.stream.network === 'xhttp'">
+    {{template "form/streamXHTTP"}}
+</template>
+
+<!-- hysteria: v18-project template (Hcloudlab Hysteria2-Hop 项目教程为准，
+     截图仅为不完整提示)。标签一律简体中文；“视频模板 …”字样仅作为备注保留，
+     实际默认值与字段集按项目模板。项目文件没有的字段不加
+     （5 个仅保存显示的字段已于 2026-10-27 按此规则删掉）。UDP 跳跃开关与下方端口跳跃
+     开关共用 inModal.hopEnabled，提交时同步写入 quicParams.udpHop（项目
+     脚本 hy2hop.py 读取的正是该字段）与面板 DNAT 状态。 -->
+<template v-if="inbound.stream.network === 'hysteria' && inbound.stream.finalmask && inbound.stream.finalmask.quicParams">
+    <a-form :colon="false" :label-col="{ md: {span:8} }" :wrapper-col="{ md: {span:14} }">
+        <a-form-item label="UDP 空闲超时（秒）">
+            <a-input-number v-model.number="inbound.stream.hysteria.udpIdleTimeout" :min="2" :max="600"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">视频模板 60 秒；项目模板 60 秒</span>
+        </a-form-item>
+        <a-form-item label="伪装">
+            <a-select v-model="inbound.stream.hysteria.masqueradeType" :dropdown-class-name="themeSwitcher.currentTheme">
+                <a-select-option value="404">default (404 page)</a-select-option>
+                <a-select-option value="file">file</a-select-option>
+                <a-select-option value="proxy">proxy</a-select-option>
+                <a-select-option value="string">string</a-select-option>
+            </a-select>
+            <span style="margin-left: 8px; color: #888;">视频模板 default (404 page)；项目模板 default (404 page)</span>
+        </a-form-item>
+        <a-form-item label="Salamander 伪装">
+            <a-switch v-model="inbound.stream.hysteria.salamanderEnabled"></a-switch>
+            <span style="margin-left: 8px; color: #888;">项目模板开启；开启后客户端必须同样开启 Salamander，否则连不上</span>
+        </a-form-item>
+        <a-form-item v-if="inbound.stream.hysteria.salamanderEnabled" label="Salamander 混淆密码">
+            <a-input v-model.trim="inbound.stream.hysteria.salamanderPassword" placeholder="留空则创建时自动生成独立密码"></a-input>
+            <span style="margin-left: 8px; color: #888;">独立于用户认证密码，切勿照抄截图示例密码；链接带 obfs=salamander</span>
+        </a-form-item>
+        <a-form-item label="拥塞控制">
+            <a-select v-model="inbound.stream.finalmask.quicParams.congestion" :dropdown-class-name="themeSwitcher.currentTheme">
+                <a-select-option value="bbr">BBR</a-select-option>
+                <a-select-option value="reno">Reno</a-select-option>
+                <a-select-option value="brutal">Brutal</a-select-option>
+                <a-select-option value="force-brutal">强制 Brutal</a-select-option>
+            </a-select>
+            <span style="margin-left: 8px; color: #888;">视频模板 BBR；项目模板 BBR</span>
+        </a-form-item>
+        <a-form-item label="Brutal 上传">
+            <a-input v-model.trim="inbound.stream.finalmask.quicParams.brutalUp" placeholder="0 mbps"></a-input>
+            <span style="margin-left: 8px; color: #888;">仅拥塞控制为 Brutal / 强制 Brutal 时生效；项目模板默认 0</span>
+        </a-form-item>
+        <a-form-item label="Brutal 下载">
+            <a-input v-model.trim="inbound.stream.finalmask.quicParams.brutalDown" placeholder="0 mbps"></a-input>
+            <span style="margin-left: 8px; color: #888;">仅拥塞控制为 Brutal / 强制 Brutal 时生效；项目模板默认 0</span>
+        </a-form-item>
+        <a-form-item label="UDP 跳跃">
+            <a-switch v-model="inModal.hopEnabled"></a-switch>
+            <span style="margin-left: 8px; color: #888;">项目模板开启（跳跃版）；视频教程跳跃版 20000-30000 / 30 秒；主端口必须在跳跃段之外</span>
+        </a-form-item>
+        <a-form-item v-if="inModal.hopEnabled" label="跳跃端口范围">
+            <a-input v-model.trim="inModal.hopRange" placeholder="20000-30000"></a-input>
+            <span style="margin-left: 8px; color: #888;">项目模板 20000-30000；20000-50000 也可用</span>
+        </a-form-item>
+        <a-form-item v-if="inModal.hopEnabled" label="跳跃间隔（秒）">
+            <a-input-number v-model.number="inModal.hopInterval" :min="5" :max="120"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">项目模板 30 秒</span>
+        </a-form-item>
+        <a-form-item label="最大空闲超时（秒）">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.maxIdleTimeout" :min="4" :max="120"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">视频模板 30 秒；项目模板 30 秒</span>
+        </a-form-item>
+        <a-form-item label="保活周期（秒）">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.keepAlivePeriod" :min="2" :max="60"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">视频模板 10 秒；项目模板 10 秒</span>
+        </a-form-item>
+        <a-form-item label="禁用路径 MTU 发现">
+            <a-switch v-model="inbound.stream.finalmask.quicParams.disablePathMTUDiscovery"></a-switch>
+            <span style="margin-left: 8px; color: #888;">项目模板开启（本次实测设置，非所有网络强制要求）；视频截图中为关闭，仅作参考</span>
+        </a-form-item>
+        <a-form-item label="最大传入流数">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.maxIncomingStreams" :min="8"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">视频模板 1024；项目模板 1024</span>
+        </a-form-item>
+        <a-form-item label="初始流窗口">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.initStreamReceiveWindow" :min="16384"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">项目模板 8388608</span>
+        </a-form-item>
+        <a-form-item label="最大流窗口">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.maxStreamReceiveWindow" :min="16384"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">项目模板 8388608</span>
+        </a-form-item>
+        <a-form-item label="初始连接窗口">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.initConnectionReceiveWindow" :min="16384"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">项目模板 20971520</span>
+        </a-form-item>
+        <a-form-item label="最大连接窗口">
+            <a-input-number v-model.number="inbound.stream.finalmask.quicParams.maxConnectionReceiveWindow" :min="16384"></a-input-number>
+            <span style="margin-left: 8px; color: #888;">项目模板 20971520</span>
+        </a-form-item>
+        <a-form-item label="调试">
+            <a-switch v-model="inbound.stream.finalmask.quicParams.debug"></a-switch>
+            <span style="margin-left: 8px; color: #888;">视频模板关；项目模板关</span>
+        </a-form-item>
+    </a-form>
+</template>
+
+<!-- sockopt -->
+<template>
+    {{template "form/streamSockopt"}}
+</template>
+
+<!-- finalmask - only for TCP, WS, HTTPUpgrade, XHTTP, mKCP -->
+<template
+    v-if="['tcp', 'ws', 'httpupgrade', 'xhttp', 'kcp'].includes(inbound.stream.network)">
+    {{template "form/streamFinalMask"}}
+</template>
+{{end}}

@@ -1,0 +1,45 @@
+{{ template "page/head_start".}}
+<style>
+#content-layout.ant-layout-content {
+max-width: 1200px;
+padding-top: 0!important;
+padding-left: 16px;
+padding-right: 16px;
+box-sizing: border-box;
+}
+</style>
+{{ template "page/head_end".}}
+
+{{ template "page/body_start".}}
+<a-layout id="app" v-cloak:class="themeSwitcher.currentTheme">
+<a-sidebar></a-sidebar>
+<a-layout id="content-layout">
+<a-layout-content>
+</a-layout-content>
+</a-layout>
+</a-layout>
+
+{{template "page/body_scripts".}}
+{{template "component/aSidebar".}}
+{{template "component/aThemeSwitch".}}
+<script>
+// 初始化 Vue 应用实例
+const app = new Vue({
+delimiters: ['[[', ']]'],
+el: '#app',
+data: {
+themeSwitcher, // 确保主题切换器对象在 Vue 实例中可用
+activeKey: '1',
+},
+
+async mounted() {
+// ：检查 URL 是否带有?tab=x 参数
+const urlParams = new URLSearchParams(window.location.search);
+const tab = urlParams.get('tab');
+if (tab) {
+this.activeKey = tab;
+}
+},
+});
+</script>
+{{ template "page/body_end".}}

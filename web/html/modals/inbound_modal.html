@@ -1,0 +1,620 @@
+{{define "modals/inboundModal"}}
+<a-modal id="inbound-modal" v-model="inModal.visible" :title="inModal.title" :dialog-style="{ top: '20px' }"
+    @ok="inModal.ok" :confirm-loading="inModal.confirmLoading" :closable="true" :mask-closable="false"
+    :class="themeSwitcher.currentTheme" :ok-text="inModal.okText" cancel-text='{{ i18n "close" }}'>
+    {{template "form/inbound"}}
+</a-modal>
+<script>
+
+    // 将 inModal 设为全局可用，确保其在任何基础路径下都能工作
+    const inModal = window.inModal = {
+        title: '',
+        visible: false,
+        confirmLoading: false,
+        okText: '{{ i18n "sure" }}',
+        isEdit: false,
+        confirm: null,
+        inbound: new Inbound(),
+        dbInbound: new DBInbound(),
+        // v15: port-hopping toggle for manual HY2 add/edit. Stored only on
+        // this modal object (not a DB field): hopping is marked by the
+        // existing remark convention 'Hysteria2-跳跃-<port>', which is what
+        // deleteInbound already detects (v21: hop modal removed).
+        hopEnabled: false,
+        hopRange: '20000-30000', // v18-project: project template 20000-30000; 20000-50000 also acceptable
+        hopInterval: 30,
+        // v17 scanner extension: REALITY 目标扫描器 (video 04:08),
+        // kept per user 2026-10-27: detection is good, keep it.
+        realityScannerVisible: false,
+        realityScannerQuery: '',
+        realityScannerResults: [],
+        realityScannerNote: '',
+        realityScannerLoading: false,
+        realityScannerDetail: null,
+        // v35: scan sequence guard — rapid cycle clicks must not let
+        // an older scan overwrite a newer domain's card.
+        realityScannerSeq: 0,
+        ok() {
+            // v13: previously this called ObjectUtil.execute() which drops
+            // the async confirm's promise and swallows any rejection, so a
+            // failed or throwing update/add (and a failed POST with an empty
+            // message) left the modal open with no feedback at all — the
+            // reported "update button does nothing" on the phone. Await the
+            // confirm and surface failures as a toast instead of silence.
+            // postWithModal still closes the modal on success, so ok()
+            // must not close it itself here.
+            (async () => {
+                try {
+                    if (typeof inModal.confirm === 'function') {
+                        await inModal.confirm(inModal.inbound, inModal.dbInbound);
+                    }
+                } catch (e) {
+                    console.error('inbound modal confirm failed:', e);
+                    if (typeof Vue !== 'undefined' && Vue.prototype && Vue.prototype.$message) {
+                        Vue.prototype.$message.error(e && e.message ? e.message : '保存失败，请重试');
+                    }
+                }
+            })();
+        },
+        show({ title = '', okText = '{{ i18n "sure" }}', inbound = null, dbInbound = null, confirm = (inbound, dbInbound) => { }, isEdit = false }) {
+            this.title = title;
+            this.okText = okText;
+            if (inbound) {
+                this.inbound = Inbound.fromJson(inbound.toJson());
+            } else {
+                this.inbound = new Inbound();
+            }
+            // 始终确保为 VLESS 协议初始化 testseed（即使尚未设置 vision 流）
+            // 这确保了 Vue 的响应式系统能正常工作
+            if (this.inbound.protocol === Protocols.VLESS && this.inbound.settings) {
+                if (!this.inbound.settings.testseed || !Array.isArray(this.inbound.settings.testseed) || this.inbound.settings.testseed.length < 4) {
+                    // 创建新数组以确保 Vue 响应式
+                    this.inbound.settings.testseed = [900, 500, 900, 256].slice();
+                }
+            }
+            if (dbInbound) {
+                this.dbInbound = new DBInbound(dbInbound);
+            } else {
+                this.dbInbound = new DBInbound();
+            }
+            // v15: hopping toggle reflects the remark convention on edit,
+            // and is off for a fresh manual inbound.
+            this.hopEnabled = !!(this.dbInbound.remark && this.dbInbound.remark.indexOf('Hysteria2-跳跃-') === 0);
+            this.realityScannerVisible = false;
+            this.realityScannerQuery = '';
+            this.realityScannerResults = [];
+            this.realityScannerNote = '';
+            this.realityScannerLoading = false;
+            this.realityScannerDetail = null;
+            this.realityScannerSeq = 0;
+            this.confirm = confirm;
+            this.visible = true;
+            this.isEdit = isEdit;
+        },
+        close() {
+            inModal.visible = false;
+            inModal.loading(false);
+        },
+        loading(loading = true) {
+            inModal.confirmLoading = loading;
+        },
+
+        // Vision Seed 方法 - 无论 Vue 上下文如何均可用
+        updateTestseed(index, value) {
+            if (!inModal.inbound || !inModal.inbound.settings) return;
+            if (!inModal.inbound.settings.testseed || !Array.isArray(inModal.inbound.settings.testseed)) {
+                inModal.inbound.settings.testseed = [900, 500, 900, 256];
+            }
+            while (inModal.inbound.settings.testseed.length <= index) {
+                inModal.inbound.settings.testseed.push(0);
+            }
+            inModal.inbound.settings.testseed[index] = value;
+        },
+
+         /**
+         * 优化后的随机 Vision Seed 生成函数 (inModal 全局对象版)
+         */
+        setRandomTestseed() {
+            // 确保对象存在
+            if (!inModal.inbound || !inModal.inbound.settings) return;
+
+            // 确保 testseed 已初始化为数组
+            if (!inModal.inbound.settings.testseed || !Array.isArray(inModal.inbound.settings.testseed) || inModal.inbound.settings.testseed.length < 4) {
+                inModal.inbound.settings.testseed = [900, 500, 900, 256].slice();
+            }
+
+            // 1. 生成 [0] 大包阈值 (500-1000)
+            let threshold = 500 + Math.floor(Math.random() * 501);
+            // 2. 生成 [1] 大包浮动 (0-500)
+            let largeVar = Math.floor(Math.random() * 501);
+            // 3. 生成 [2] 大包目标最低长度 (必须 >= threshold)
+            let targetLength = threshold + Math.floor(Math.random() * 201);
+            // 4. 生成 [3] 小包浮动 (0-300)
+            let smallVar = Math.floor(Math.random() * 301);
+
+            inModal.inbound.settings.testseed = [threshold, largeVar, targetLength, smallVar];
+        },
+
+        resetTestseed() {
+            if (!inModal.inbound || !inModal.inbound.settings) return;
+            inModal.inbound.settings.testseed = [900, 500, 900, 256].slice();
+        }
+    };
+
+    // 全局存储 Vue 实例以确保方法始终可访问
+    let inboundModalVueInstance = null;
+    
+    inboundModalVueInstance = new Vue({
+        delimiters: ['[[', ']]'],
+        el: '#inbound-modal',
+        data: {
+            inModal: inModal,
+            delayedStart: false,
+            get inbound() {
+                return inModal.inbound;
+            },
+            get dbInbound() {
+                return inModal.dbInbound;
+            },
+            get isEdit() {
+                return inModal.isEdit;
+            },
+            get client() {
+                return inModal.inbound && inModal.inbound.clients && inModal.inbound.clients.length > 0 ? inModal.inbound.clients[0] : null;
+            },
+            get datepicker() {
+                return app.datepicker;
+            },
+            get delayedExpireDays() {
+                return this.client && this.client.expiryTime < 0 ? this.client.expiryTime / -86400000 : 0;
+            },
+            set delayedExpireDays(days) {
+                this.client.expiryTime = -86400000 * days;
+            },
+            // v14: inbound form embeds form/client.html, which binds
+            // v-model="expiryAction" (v12 two-choice expiry selector), but
+            // this modal's Vue instance never defined it, so its render
+            // threw "expiryAction is not defined", the instance never
+            // mounted, and inModal.visible=true rendered no modal at all
+            // (top + and HY2 edit both dead on phone and desktop).
+            // Mirror client_modal.html exactly: reset>0 -> 'renew', else 'stop'.
+            get expiryAction() {
+                return this.client && this.client.reset > 0 ? 'renew' : 'stop';
+            },
+            set expiryAction(value) {
+                if (!this.client) return;
+                if (value === 'renew') {
+                    if (!this.client.reset) this.client.reset = 30;
+                } else {
+                    this.client.reset = 0;
+                }
+            },
+            get externalProxy() {
+                return this.inbound.stream.externalProxy.length > 0;
+            },
+            set externalProxy(value) {
+                if (value) {
+                    inModal.inbound.stream.externalProxy = [{
+                        forceTls: "same",
+                        dest: window.location.hostname,
+                        port: inModal.inbound.port,
+                        remark: ""
+                    }];
+                } else {
+                    inModal.inbound.stream.externalProxy = [];
+                }
+            }
+        },
+
+        watch: {
+            'inModal.inbound.stream.security'(newVal, oldVal) {
+                // 当安全设置从 reality/tls 更改为 none 时清除 flow
+                if (inModal.inbound.protocol == Protocols.VLESS && !inModal.inbound.canEnableTlsFlow()) {
+                    inModal.inbound.settings.vlesses.forEach(client => {
+                        client.flow = "";
+                    });
+                }
+            },
+            // 确保启用 vision 流时始终初始化 testseed
+            'inModal.inbound.settings.vlesses': {
+                handler() {
+                    if (inModal.inbound.protocol === Protocols.VLESS && inModal.inbound.settings && inModal.inbound.settings.vlesses) {
+                        const hasVisionFlow = inModal.inbound.settings.vlesses.some(c => c.flow === 'xtls-rprx-vision' || c.flow === 'xtls-rprx-vision-udp443');
+                        if (hasVisionFlow && (!inModal.inbound.settings.testseed || !Array.isArray(inModal.inbound.settings.testseed) || inModal.inbound.settings.testseed.length < 4)) {
+                            inModal.inbound.settings.testseed = [900, 500, 900, 256];
+                        }
+                    }
+                },
+                deep: true
+            }
+        },
+
+        methods: {
+            streamNetworkChange() {
+                // v17-video: switching transmission to hysteria also
+                // creates video QuicParams if missing (old inbounds /
+                // direct network switch), so the hysteria section in
+                // stream_settings.html is never hidden by a null object.
+                if (this.inModal.inbound.stream.network === 'hysteria' && this.inModal.inbound.stream.finalmask && !this.inModal.inbound.stream.finalmask.quicParams && typeof QuicParamsSettings !== 'undefined') {
+                    this.inModal.inbound.stream.finalmask.quicParams = new QuicParamsSettings('bbr', false, 30, 10, false, 1024);
+                }
+                // apex28: 手动新建 Hysteria2 时，传输切到 hysteria 且证书
+                // 还是空的，默认直接用面板自己的证书（与“从面板设置证书”
+                // 按钮同一机制：app.defaultCert/defaultKey 文件路径）+ 面板
+                // 域名作 SNI，不用用户每次点按钮，也不再默认自签。只在新建
+                //（!isEdit）且证书为空时生效，编辑旧入站绝不覆盖已有证书
+                // 或 SNI；面板未配证书/域名时原样不动（用户仍可点按钮或
+                // 手动贴证书）。
+                if (!this.isEdit && this.inModal.inbound.stream.network === 'hysteria') {
+                    const tls = this.inModal.inbound.stream.tls;
+                    const certs = tls && tls.certs ? tls.certs : [];
+                    const certEmpty = certs.length === 0 || certs.every(c => !c.certFile && !c.cert);
+                    if (certEmpty && certs.length > 0 && typeof app !== 'undefined' && app.defaultCert && app.defaultKey) {
+                        this.setDefaultCertData(0);
+                        if (!tls.sni && app.panelDomain) {
+                            tls.sni = app.panelDomain;
+                        }
+                    }
+                }
+                if (!inModal.inbound.canEnableTls()) {
+                    this.inModal.inbound.stream.security = 'none';
+                }
+                if (!inModal.inbound.canEnableReality()) {
+                    this.inModal.inbound.reality = false;
+                }
+                if (this.inModal.inbound.protocol == Protocols.VLESS && !inModal.inbound.canEnableTlsFlow()) {
+                    this.inModal.inbound.settings.vlesses.forEach(client => {
+                        client.flow = "";
+                    });
+                }
+            },
+            SSMethodChange() {
+                this.inModal.inbound.settings.password = RandomUtil.randomShadowsocksPassword(this.inModal.inbound.settings.method)
+                
+                if (this.inModal.inbound.isSSMultiUser) {
+                    if (this.inModal.inbound.settings.shadowsockses.length == 0) {
+                        this.inModal.inbound.settings.shadowsockses = [new Inbound.ShadowsocksSettings.Shadowsocks()];
+                    }
+                    if (!this.inModal.inbound.isSS2022) {
+                        this.inModal.inbound.settings.shadowsockses.forEach(client => {
+                            client.method = this.inModal.inbound.settings.method;
+                        })
+                    } else {
+                        this.inModal.inbound.settings.shadowsockses.forEach(client => {
+                            client.method = "";
+                        })
+                    }
+                    this.inModal.inbound.settings.shadowsockses.forEach(client => {
+                        client.password = RandomUtil.randomShadowsocksPassword(this.inModal.inbound.settings.method)
+                    })
+                } else {
+                    if (this.inModal.inbound.settings.shadowsockses.length > 0) {
+                        this.inModal.inbound.settings.shadowsockses = [];
+                    }
+                }
+            },
+            setDefaultCertData(index) {
+                inModal.inbound.stream.tls.certs[index].certFile = app.defaultCert;
+                inModal.inbound.stream.tls.certs[index].keyFile = app.defaultKey;
+            },
+            async getNewX25519Cert() {
+                inModal.loading(true);
+                const msg = await HttpUtil.get('/panel/api/server/getNewX25519Cert');
+                inModal.loading(false);
+                if (!msg.success) {
+                    return;
+                }
+                inModal.inbound.stream.reality.privateKey = msg.obj.privateKey;
+                inModal.inbound.stream.reality.settings.publicKey = msg.obj.publicKey;
+            },
+            // v17: REALITY target/SNI selection REPLACES the old v5 fixed
+            // 12-domain cycle entirely. There is no cycle path left:
+            // randomize (upstream PR #3577 model, sync icon) picks a
+            // random candidate != current, and keyword search filters
+            // the approved candidate pool. Selecting a domain ALWAYS
+            // sets Target and SNI/serverNames together atomically.
+            // v18-original: Reality template is the user's ORIGINAL
+            // 12-domain cycle (non-CF, must not resolve domestically
+            // from China-side DNS). 2026-10-28 user order: add 11
+            // domains to the preset, cycle is now 23 domains in
+            // order; backend approved pool is exactly these 23
+            // (the 7 extra approved-only domains were removed
+            // 2026-10-28, user wants only requested presets).
+            // Video's random-from-19 + keyword search replaced the
+            // cycle in v17 and are removed; the scanner itself is KEPT
+            // (user: detection is good) and works on the same target
+            // field, it does not change the template default.
+            realityCycleDomains() {
+                return ['www.cam.ac.uk', 'www.ed.ac.uk', 'www.utoronto.ca', 'www.harvard.edu', 'www.usc.edu', 'www.georgetown.edu', 'www.hmc.edu', 'www.titech.ac.jp', 'www.cisco.com', 'www.nokia.com', 'www.hoyoverse.com', 'www.lovelive-anime.jp', 'www.revolve.com', 'www.samsung.com', 'www.oracle.com', 'www.intel.com', 'www.adobe.com', 'www.dell.com', 'store.steampowered.com', 'www.nvidia.com', 'www.lenovo.com', 'www.hp.com', 'www.ibm.com', 'www.ea.com', 'www.blizzard.com', 'www.canon.com', 'www.asus.com', 'www.nikon.com', 'www.toyota.com', 'www.lg.com'];
+            },
+            setRealityDomain(domain) {
+                const reality = inModal.inbound && inModal.inbound.stream ? inModal.inbound.stream.reality : null;
+                if (!reality || !domain) return false;
+                reality.target = domain + ':443';
+                reality.serverNames = domain;
+                return true;
+            },
+            // Original template behaviour: one click moves to the NEXT
+            // domain in the cycle (wraps to the first); target and SNI
+            // change together. Stateless: derived from the current
+            // target each click, so edit mode is safe.
+            cycleRealityDomain() {
+                const domains = this.realityCycleDomains();
+                const reality = inModal.inbound && inModal.inbound.stream ? inModal.inbound.stream.reality : null;
+                if (!reality) return;
+                let current = '';
+                if (reality.target) current = String(reality.target).split(':')[0].trim();
+                if (!current && reality.serverNames) current = String(reality.serverNames).split(',')[0].trim();
+                const idx = domains.indexOf(current);
+                const next = domains[(idx + 1) % domains.length];
+                this.setRealityDomain(next);
+                // v35 fix (user 2026-10-28 phone screenshot: Target/SNI
+                // cycled to nokia, scanner below still showed the
+                // previous hoyoverse input + card). Cycle must sync
+                // the scanner with Target: input follows the new
+                // domain, stale card/results are cleared, and the new
+                // domain is scanned at once — scanner display can
+                // never again show a different domain than Target.
+                inModal.realityScannerQuery = next;
+                inModal.realityScannerResults = [];
+                inModal.realityScannerDetail = null;
+                inModal.realityScannerNote = '';
+                this.scanRealityDomain(next);
+            },
+            // v38: direct pick (user 2026-10-28 phone complaint: cycling
+            // one by one to cam took half a day). Same effect as a
+            // cycle step, but to the chosen domain in one tap: Target
+            // + SNI together, scanner synced and rescanned, so the
+            // display can never show a different domain than Target.
+            selectRealityDomain(domain) {
+                if (!domain) return;
+                const reality = inModal.inbound && inModal.inbound.stream ? inModal.inbound.stream.reality : null;
+                if (!reality) return;
+                this.setRealityDomain(domain);
+                inModal.realityScannerQuery = domain;
+                inModal.realityScannerResults = [];
+                inModal.realityScannerDetail = null;
+                inModal.realityScannerNote = '';
+                this.scanRealityDomain(domain);
+            },
+            // v17 scanner extension, KEPT per user 2026-10-27
+            // (detection is good): REALITY 目标扫描器, as demoed in the
+            // video (Scan + Find Target buttons). Opens the scanner
+            // panel; Scan calls the backend; per-row Use reuses
+            // setRealityDomain (Target + SNI atomically) and closes
+            // the scanner. The cycle button is the quick path inside
+            // the scanner. IP/CIDR input is rejected by the backend
+            // with a clear message (range scanning not implemented) -
+            // never fake rows. Backend pool is 30 approved non-CF
+            // domains, exactly the cycle list (no cloudflare.com,
+            // no microsoft, no extra approved-only domains); it never sets
+            // a default target, only the row the user clicks Use on.
+            openRealityScanner() {
+                inModal.realityScannerVisible = true;
+            },
+            // User logic 2026-10-27 05:58: manually enter a domain,
+            // scan it, and the detail popup (his panel's card) is the
+            // result. The manual domain is the Target field itself:
+            // 扫描 in the cycle row scans whatever is
+            // currently typed in Target (e.g. www.cisco.com:443),
+            // and a single-domain scan auto-opens the detail popup
+            // instead of stopping at the table. Empty Target falls
+            // back to the scanner section (blank = approved pool).
+            // v21 DEFINITIVE: cycle-row 扫描 POSTs the domain taken
+            // DIRECTLY from Target at click time, bypassing
+            // realityScannerQuery state, the scanner DOM input, and
+            // modal-open resets entirely. The 06:37 phone bug (Target
+            // www.nokia.com:443 visible, backend empty-query toast)
+            // happened because the old path trusted that state, which
+            // show() resets to '' and which can desync from what the
+            // user sees (mobile v-model sync, stale tab JS). This path
+            // cannot post empty when Target holds a domain: empty
+            // Target sets only an inline note and returns, no POST,
+            // no toast. Port stripping is generic (any :port), not
+            // :443-only.
+            stripRealityDomain(raw) {
+                if (raw === undefined || raw === null) return '';
+                let q = String(raw).trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
+                if (q.indexOf(':') >= 0) q = q.split(':')[0].trim();
+                return q;
+            },
+            realityTargetDomain() {
+                const reality = inModal.inbound && inModal.inbound.stream ? inModal.inbound.stream.reality : null;
+                if (!reality) return '';
+                let d = this.stripRealityDomain(reality.target);
+                if (!d && reality.serverNames) d = this.stripRealityDomain(String(reality.serverNames).split(',')[0]);
+                return d;
+            },
+            // apex23: cycle-row 扫描 removed (user 2026-10-27 06:59,
+            // it duplicated the scanner-section 扫描); this function
+            // went with it. Single scan entry is scanRealityTargets
+            // below, via the always-visible scanner section.
+            closeRealityScanner() {
+                inModal.realityScannerVisible = false;
+            },
+            // v21: single POST path for all scans. scanRealityDomain
+            // takes the domain as an argument and never reads state or
+            // DOM, so a desync can never turn a visible domain into an
+            // empty POST. The scanner-section button resolves its query
+            // as: scanner state -> scanner DOM input value -> Target ->
+            // SNI, each generically port-stripped; a truly empty query
+            // is blocked here with an inline note only - no POST, no
+            // toast, so the backend empty-error toast is unreachable
+            // from the UI. (The backend still rejects empty directly.)
+            async scanRealityDomain(domain) {
+                domain = this.stripRealityDomain(domain);
+                if (!domain) {
+                    inModal.realityScannerNote = '请手动输入要检测的域名（如 www.samsung.com），只做单域名检测';
+                    inModal.realityScannerResults = [];
+                    inModal.realityScannerDetail = null;
+                    return;
+                }
+                // v35: sequence guard for rapid cycle clicks.
+                const mySeq = (inModal.realityScannerSeq || 0) + 1;
+                inModal.realityScannerSeq = mySeq;
+                inModal.realityScannerQuery = domain;
+                inModal.realityScannerLoading = true;
+                // apex22 diagnostic: show the exact domain string about
+                // to be POSTed, so a user screenshot proves what the
+                // code thinks the domain is (success/failure below
+                // overwrites this note). Root cause of the 06:50 empty
+                // bug was server-side binding order, not this string,
+                // but this note makes any recurrence diagnosable at once.
+                inModal.realityScannerNote = '正在检测：' + domain;
+                try {
+                    const msg = await HttpUtil.post('/panel/api/server/scanRealityTargets', { query: domain });
+                    // v35: stale scan (a newer cycle/scan started
+                    // while this one was in flight) must not overwrite
+                    // the newer domain's input/card.
+                    if (mySeq !== inModal.realityScannerSeq) return;
+                    if (!msg || !msg.success) {
+                        inModal.realityScannerNote = (msg && msg.msg) ? msg.msg : '扫描失败，请重试';
+                        inModal.realityScannerResults = [];
+                        inModal.realityScannerDetail = null;
+                        return;
+                    }
+                    const obj = msg.obj || {};
+                    inModal.realityScannerResults = obj.rows || [];
+                    // apex23: do NOT echo the backend's long note
+                    // ("单域名检测：手动输入域名，实测其 TLS 是否符合
+                    // Reality 目标使用标准；面板服务器在境外扫描，不证…")
+                    // into the UI on success — user 2026-10-27 06:59
+                    // circled it as clutter. The detail popup itself
+                    // is the result; a note is shown only on failure.
+                    inModal.realityScannerNote = '';
+                    // apex23 clarification (user 2026-10-27 07:01):
+                    // click 扫描 must DIRECTLY show the dark-green
+                    // detail popup — no table, no row click. Backend
+                    // always returns exactly one row for a single
+                    // domain (可用, or 不可用 with reason below the
+                    // card), so open the first row unconditionally
+                    // whenever any row came back.
+                    if (inModal.realityScannerResults.length > 0) {
+                        inModal.realityScannerDetail = inModal.realityScannerResults[0];
+                    }
+                } catch (e) {
+                    if (mySeq !== inModal.realityScannerSeq) return;
+                    inModal.realityScannerNote = '扫描失败：' + (e && e.message ? e.message : e);
+                    inModal.realityScannerResults = [];
+                    inModal.realityScannerDetail = null;
+                } finally {
+                    if (mySeq === inModal.realityScannerSeq) inModal.realityScannerLoading = false;
+                }
+            },
+            async scanRealityTargets() {
+                let q = this.stripRealityDomain(inModal.realityScannerQuery);
+                if (!q && typeof document !== 'undefined') {
+                    const el = document.getElementById('reality-scanner-input');
+                    if (el && el.value) q = this.stripRealityDomain(el.value);
+                }
+                if (!q) q = this.realityTargetDomain();
+                await this.scanRealityDomain(q);
+            },
+            useRealityScannerTarget(domain) {
+                if (!domain) return false;
+                // apex25: 不可用 (incl. CF CDN) must not silently become
+                // the form's Target+SNI via 使用; the button is also
+                // disabled in the template, this is the second guard.
+                if (inModal.realityScannerDetail && inModal.realityScannerDetail.status !== '可用') return false;
+                const ok = this.setRealityDomain(domain);
+                if (ok) {
+                    inModal.realityScannerVisible = false;
+                    inModal.realityScannerDetail = null;
+                }
+                return ok;
+            },
+            async getNewmldsa65() {
+                inModal.loading(true);
+                const msg = await HttpUtil.get('/panel/api/server/getNewmldsa65');
+                inModal.loading(false);
+                if (!msg.success) {
+                    return;
+                }
+                inModal.inbound.stream.reality.mldsa65Seed = msg.obj.seed;
+                inModal.inbound.stream.reality.settings.mldsa65Verify = msg.obj.verify;
+            },
+            async getNewEchCert() {
+                inModal.loading(true);
+                const msg = await HttpUtil.post('/panel/api/server/getNewEchCert', { sni: inModal.inbound.stream.tls.sni });
+                inModal.loading(false);
+                if (!msg.success) {
+                    return;
+                }
+                inModal.inbound.stream.tls.echServerKeys = msg.obj.echServerKeys;
+                inModal.inbound.stream.tls.settings.echConfigList = msg.obj.echConfigList;
+            },
+                async getNewVlessEnc() {
+                inModal.loading(true);
+                const msg = await HttpUtil.get('/panel/api/server/getNewVlessEnc');
+                inModal.loading(false);
+
+                if (!msg.success) {
+                    return;
+                }
+
+                const auths = msg.obj.auths || [];
+                const selected = inModal.inbound.settings.selectedAuth;
+                const block = auths.find(a => a.label === selected);
+
+                if (!block) {
+                    console.error("No auth block for", selected);
+                    return;
+                }
+
+                inModal.inbound.settings.decryption = block.decryption;
+                inModal.inbound.settings.encryption = block.encryption;
+            },
+            clearKeys() {
+                this.inbound.settings.decryption = 'none';
+                this.inbound.settings.encryption = '';
+            },
+            
+            // Vision Seed 方法 - 必须在 Vue methods 中以进行正确的绑定
+            updateTestseed(index, value) {
+                if (!this.inbound.settings.testseed || !Array.isArray(this.inbound.settings.testseed)) {
+                    this.$set(this.inbound.settings, 'testseed', [900, 500, 900, 256]);
+                }
+                while (this.inbound.settings.testseed.length <= index) {
+                    this.inbound.settings.testseed.push(0);
+                }
+                this.$set(this.inbound.settings.testseed, index, value);
+            },
+
+            /**
+             * 优化后的随机 Vision Seed 生成函数 (Vue 实例版)
+             */
+            setRandomTestseed() {
+                // 确保对象存在
+                if (!this.inbound || !this.inbound.settings) return;
+
+                // 1. 生成 [0] 大包阈值
+                // 建议范围：500 - 1000 (避免太小导致所有包都被当做大包)
+                let threshold = 500 + Math.floor(Math.random() * 501);
+
+                // 2. 生成 [1] 大包浮动
+                // 建议范围：0 - 500
+                let largeVar = Math.floor(Math.random() * 501);
+
+                // 3. 生成 [2] 大包目标最低长度
+                // 逻辑：必须 >= threshold。在 threshold 基础上增加 0-200 的随机量
+                // 这样永远保证 seed[2] >= seed[0]，避免内核逻辑崩溃
+                let targetLength = threshold + Math.floor(Math.random() * 201);
+
+                // 4. 生成 [3] 小包浮动
+                // 建议范围：0 - 300
+                let smallVar = Math.floor(Math.random() * 301);
+
+                // 使用 Vue.set 确保 UI 响应式更新
+                this.$set(this.inbound.settings, 'testseed', [threshold, largeVar, targetLength, smallVar]);
+            },
+
+            resetTestseed() {
+                // 使用 Vue.set 重置为默认值
+                this.$set(this.inbound.settings, 'testseed', [900, 500, 900, 256]);
+            }
+                
+        },
+    });
+
+</script>
+{{end}}

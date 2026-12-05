@@ -1,0 +1,304 @@
+{{define "component/themeSwitchTemplate"}}
+<template>
+  <a-menu :theme="themeSwitcher.currentTheme" mode="inline" selected-keys="">
+    <a-sub-menu>
+      <span slot="title">
+        <a-icon type="bulb" :theme="themeSwitcher.isDarkTheme ? 'filled' : 'outlined'"></a-icon>
+        <span>{{ i18n "menu.theme" }}</span>
+      </span>
+      <a-menu-item id="change-theme" class="ant-menu-theme-switch" @mousedown="themeSwitcher.animationsOff()">
+        <span>{{ i18n "menu.dark" }}</span>
+        <a-switch :style="{ marginLeft: '2px' }" size="small" :default-checked="themeSwitcher.isDarkTheme"
+          @change="themeSwitcher.toggleTheme()"></a-switch>
+      </a-menu-item>
+      <a-menu-item id="change-theme-ultra" v-if="themeSwitcher.isDarkTheme" class="ant-menu-theme-switch"
+        @mousedown="themeSwitcher.animationsOffUltra()">
+        <span>{{ i18n "menu.ultraDark" }}</span>
+        <a-checkbox :style="{ marginLeft: '2px' }" :checked="themeSwitcher.isUltra"
+          @click="themeSwitcher.toggleUltra()"></a-checkbox>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('default')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#008771', marginRight: '6px' }"></span>
+        <span>默认墨绿</span>
+        <a-icon v-if="themeSwitcher.preset === 'default'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('obsidian')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#21242a', marginRight: '6px', border: '1px solid #888' }"></span>
+        <span>曜石黑</span>
+        <a-icon v-if="themeSwitcher.preset === 'obsidian'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('eye-light')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#4aa88a', marginRight: '6px' }"></span>
+        <span>浅色护眼</span>
+        <a-icon v-if="themeSwitcher.preset === 'eye-light'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('purple')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#722ed1', marginRight: '6px' }"></span>
+        <span>紫夜</span>
+        <a-icon v-if="themeSwitcher.preset === 'purple'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('black-gold')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#d9a441', marginRight: '6px' }"></span>
+        <span>黑金</span>
+        <a-icon v-if="themeSwitcher.preset === 'black-gold'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('night-blue')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#1a8cff', marginRight: '6px' }"></span>
+        <span>极夜蓝</span>
+        <a-icon v-if="themeSwitcher.preset === 'night-blue'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('flame-red')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#f44336', marginRight: '6px' }"></span>
+        <span>烈焰红</span>
+        <a-icon v-if="themeSwitcher.preset === 'flame-red'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('sakura-pink')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#f48fb1', marginRight: '6px' }"></span>
+        <span>樱花粉</span>
+        <a-icon v-if="themeSwitcher.preset === 'sakura-pink'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('rose-red')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#e91e63', marginRight: '6px' }"></span>
+        <span>玫瑰红</span>
+        <a-icon v-if="themeSwitcher.preset === 'rose-red'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('jade-green')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#4caf50', marginRight: '6px' }"></span>
+        <span>翠绿</span>
+        <a-icon v-if="themeSwitcher.preset === 'jade-green'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('lemon-green')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#cddc39', marginRight: '6px' }"></span>
+        <span>柠檬绿</span>
+        <a-icon v-if="themeSwitcher.preset === 'lemon-green'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('coffee-brown')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#795548', marginRight: '6px' }"></span>
+        <span>咖啡棕</span>
+        <a-icon v-if="themeSwitcher.preset === 'coffee-brown'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('smoke-gray')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#9e9e9e', marginRight: '6px' }"></span>
+        <span>烟灰</span>
+        <a-icon v-if="themeSwitcher.preset === 'smoke-gray'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('slate-bluegray')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#607d8b', marginRight: '6px' }"></span>
+        <span>石板灰蓝</span>
+        <a-icon v-if="themeSwitcher.preset === 'slate-bluegray'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('emerald-green')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#00c853', marginRight: '6px' }"></span>
+        <span>翡翠绿</span>
+        <a-icon v-if="themeSwitcher.preset === 'emerald-green'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+      <a-menu-item class="ant-menu-theme-switch" @click="themeSwitcher.setPreset('navy-blue')">
+        <span :style="{ display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%', background: '#283593', marginRight: '6px' }"></span>
+        <span>藏青</span>
+        <a-icon v-if="themeSwitcher.preset === 'navy-blue'" type="check" :style="{ marginLeft: '2px' }"></a-icon>
+      </a-menu-item>
+    </a-sub-menu>
+  </a-menu>
+</template>
+{{end}}
+
+{{define "component/themeSwitchTemplateLogin"}}
+<template>
+  <a-space @mousedown="themeSwitcher.animationsOff()" id="change-theme" direction="vertical" :size="10" :style="{ width: '100%' }">
+    <a-space direction="horizontal" size="small">
+      <a-switch size="small" :default-checked="themeSwitcher.isDarkTheme" @change="themeSwitcher.toggleTheme()"></a-switch>
+      <span>{{ i18n "menu.dark" }}</span>
+    </a-space>
+    <a-space direction="horizontal" size="small">
+      <span>主题预设</span>
+      <select :value="themeSwitcher.preset" @change="themeSwitcher.setPreset($event.target.value)">
+        <option value="default">默认墨绿</option>
+        <option value="obsidian">曜石黑</option>
+        <option value="eye-light">浅色护眼</option>
+        <option value="purple">紫夜</option>
+        <option value="black-gold">黑金</option>
+        <option value="night-blue">极夜蓝</option>
+        <option value="flame-red">烈焰红</option>
+        <option value="sakura-pink">樱花粉</option>
+        <option value="rose-red">玫瑰红</option>
+        <option value="jade-green">翠绿</option>
+        <option value="lemon-green">柠檬绿</option>
+        <option value="coffee-brown">咖啡棕</option>
+        <option value="smoke-gray">烟灰</option>
+        <option value="slate-bluegray">石板灰蓝</option>
+        <option value="emerald-green">翡翠绿</option>
+        <option value="navy-blue">藏青</option>
+      </select>
+    </a-space>
+    <a-space v-if="themeSwitcher.isDarkTheme" direction="horizontal" size="small">
+      <a-checkbox :checked="themeSwitcher.isUltra" @click="themeSwitcher.toggleUltra()"></a-checkbox>
+      <span>{{ i18n "menu.ultraDark" }}</span>
+    </a-space>
+  </a-space>
+</template>
+{{end}}
+
+{{define "component/aThemeSwitch"}}
+<script>
+  function createThemeSwitcher() {
+    const PRESET_KEYS = ['default', 'obsidian', 'eye-light', 'purple', 'black-gold', 'night-blue', 'flame-red', 'sakura-pink', 'rose-red', 'jade-green', 'lemon-green', 'coffee-brown', 'smoke-gray', 'slate-bluegray', 'emerald-green', 'navy-blue'];
+    let storedPreset = localStorage.getItem('rpanel-theme-preset');
+    if (PRESET_KEYS.indexOf(storedPreset) === -1) {
+      storedPreset = 'default';
+    }
+    let isDarkTheme = localStorage.getItem('dark-mode') === 'true';
+    let isUltra = localStorage.getItem('isUltraDarkThemeEnabled') === 'true';
+    // Preset determines dark/light on load, so the preset is never
+    // overwritten by a stale dark/ultra flag from a previous preset.
+    if (storedPreset === 'eye-light') {
+      isDarkTheme = false;
+      isUltra = false;
+    } else if (storedPreset === 'purple' || storedPreset === 'black-gold' || storedPreset === 'night-blue' || storedPreset === 'flame-red' || storedPreset === 'sakura-pink' || storedPreset === 'rose-red' || storedPreset === 'jade-green' || storedPreset === 'lemon-green' || storedPreset === 'coffee-brown' || storedPreset === 'smoke-gray' || storedPreset === 'slate-bluegray' || storedPreset === 'emerald-green' || storedPreset === 'navy-blue') {
+      isDarkTheme = true;
+      isUltra = false;
+    } else if (storedPreset === 'obsidian') {
+      isDarkTheme = true;
+      isUltra = true;
+    }
+    // Remember the dark switch value for the default preset, so
+    // returning to default restores the user's own dark/light choice.
+    if (localStorage.getItem('rpanel-default-dark') === null) {
+      localStorage.setItem('rpanel-default-dark', isDarkTheme.toString());
+    }
+    if (isUltra) {
+      document.documentElement.setAttribute('data-theme', 'ultra-dark');
+    }
+    document.documentElement.setAttribute('data-preset', storedPreset);
+    const theme = isDarkTheme ? 'dark' : 'light';
+    document.querySelector('body').setAttribute('class', theme);
+    function applyDarkUltra(dark, ultra) {
+      if (ultra) {
+        document.documentElement.setAttribute('data-theme', 'ultra-dark');
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+      document.querySelector('body').setAttribute('class', dark ? 'dark' : 'light');
+      const msg = document.getElementById('message');
+      if (msg) {
+        msg.className = dark ? 'dark' : 'light';
+      }
+    }
+    return {
+      animationsOff() {
+        document.documentElement.setAttribute('data-theme-animations', 'off');
+        const themeAnimations = document.querySelector('#change-theme');
+        themeAnimations.addEventListener('mouseleave', () => {
+          document.documentElement.removeAttribute('data-theme-animations');
+        });
+        themeAnimations.addEventListener('touchend', () => {
+          document.documentElement.removeAttribute('data-theme-animations');
+        });
+      },
+      animationsOffUltra() {
+        document.documentElement.setAttribute('data-theme-animations', 'off');
+        const themeAnimationsUltra = document.querySelector('#change-theme-ultra');
+        themeAnimationsUltra.addEventListener('mouseleave', () => {
+          document.documentElement.removeAttribute('data-theme-animations');
+        });
+        themeAnimationsUltra.addEventListener('touchend', () => {
+          document.documentElement.removeAttribute('data-theme-animations');
+        });
+      },
+      isDarkTheme,
+      isUltra,
+      preset: storedPreset,
+      get currentTheme() {
+        return this.isDarkTheme ? 'dark' : 'light';
+      },
+      setPreset(preset) {
+        if (PRESET_KEYS.indexOf(preset) === -1) {
+          preset = 'default';
+        }
+        this.preset = preset;
+        localStorage.setItem('rpanel-theme-preset', preset);
+        document.documentElement.setAttribute('data-preset', preset);
+        if (preset === 'eye-light') {
+          this.isDarkTheme = false;
+          this.isUltra = false;
+          localStorage.setItem('dark-mode', 'false');
+          localStorage.setItem('isUltraDarkThemeEnabled', 'false');
+        } else if (preset === 'purple' || preset === 'black-gold' || preset === 'night-blue' || preset === 'flame-red' || preset === 'sakura-pink' || preset === 'rose-red' || preset === 'jade-green' || preset === 'lemon-green' || preset === 'coffee-brown' || preset === 'smoke-gray' || preset === 'slate-bluegray' || preset === 'emerald-green' || preset === 'navy-blue') {
+          this.isDarkTheme = true;
+          this.isUltra = false;
+          localStorage.setItem('dark-mode', 'true');
+          localStorage.setItem('isUltraDarkThemeEnabled', 'false');
+        } else if (preset === 'obsidian') {
+          this.isDarkTheme = true;
+          this.isUltra = true;
+          localStorage.setItem('dark-mode', 'true');
+          localStorage.setItem('isUltraDarkThemeEnabled', 'true');
+        } else {
+          // default: follow the stored dark switch, never stay in ultra
+          const defaultDark = localStorage.getItem('rpanel-default-dark') === 'true';
+          this.isDarkTheme = defaultDark;
+          this.isUltra = false;
+          localStorage.setItem('dark-mode', defaultDark.toString());
+          localStorage.setItem('isUltraDarkThemeEnabled', 'false');
+        }
+        applyDarkUltra(this.isDarkTheme, this.isUltra);
+      },
+      toggleTheme() {
+        this.isDarkTheme = !this.isDarkTheme;
+        this.isUltra = false;
+        // Manual dark switch returns to the default preset, so the
+        // preset is not silently overwritten by the old switch.
+        this.preset = 'default';
+        localStorage.setItem('dark-mode', this.isDarkTheme);
+        localStorage.setItem('rpanel-default-dark', this.isDarkTheme);
+        localStorage.setItem('isUltraDarkThemeEnabled', 'false');
+        localStorage.setItem('rpanel-theme-preset', 'default');
+        document.documentElement.setAttribute('data-preset', 'default');
+        document.documentElement.removeAttribute('data-theme');
+        document.querySelector('body').setAttribute('class', this.isDarkTheme ? 'dark' : 'light');
+        document.getElementById('message').className = themeSwitcher.currentTheme;
+      },
+      toggleUltra() {
+        this.isUltra = !this.isUltra;
+        if (this.isUltra) {
+          this.isDarkTheme = true;
+          this.preset = 'obsidian';
+          localStorage.setItem('rpanel-theme-preset', 'obsidian');
+          document.documentElement.setAttribute('data-preset', 'obsidian');
+          localStorage.setItem('dark-mode', 'true');
+        } else {
+          this.preset = 'default';
+          localStorage.setItem('rpanel-theme-preset', 'default');
+          document.documentElement.setAttribute('data-preset', 'default');
+        }
+        localStorage.setItem('isUltraDarkThemeEnabled', this.isUltra.toString());
+        applyDarkUltra(this.isDarkTheme, this.isUltra);
+      }
+    };
+  }
+  const themeSwitcher = createThemeSwitcher();
+  Vue.component('a-theme-switch', {
+    template: `{{template "component/themeSwitchTemplate"}}`,
+    data: () => ({
+      themeSwitcher
+    }),
+    mounted() {
+      this.$message.config({
+        getContainer: () => document.getElementById('message')
+      });
+      document.getElementById('message').className = themeSwitcher.currentTheme;
+    }
+  });
+  Vue.component('a-theme-switch-login', {
+    template: `{{template "component/themeSwitchTemplateLogin"}}`,
+    data: () => ({
+      themeSwitcher
+    }),
+    mounted() {
+      this.$message.config({
+        getContainer: () => document.getElementById('message')
+      });
+      document.getElementById('message').className = themeSwitcher.currentTheme;
+    }
+  });
+</script>
+{{end}}

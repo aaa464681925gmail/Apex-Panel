@@ -1,0 +1,151 @@
+{{define "form/realitySettings"}}
+<template>
+    <a-form-item label='Show'>
+        <a-switch v-model="inbound.stream.reality.show"></a-switch>
+    </a-form-item>
+    <a-form-item label='Xver'>
+        <a-input-number v-model.number="inbound.stream.reality.xver" :min="0"></a-input-number>
+    </a-form-item>
+    <a-form-item label='uTLS'>
+        <a-select v-model="inbound.stream.reality.settings.fingerprint" :style="{ width: '100%' }"
+            :dropdown-class-name="themeSwitcher.currentTheme">
+            <a-select-option v-for="key in UTLS_FINGERPRINT" :value="key">[[ key ]]</a-select-option>
+        </a-select>
+    </a-form-item>
+    <a-form-item>
+        <template slot="label">
+            <a-tooltip>
+                <template slot="title">
+                    <span>切换到下一个伪装域名（目标与 SNI 一起换）</span>
+                </template> Target <a-icon @click="cycleRealityDomain" type="sync"></a-icon>
+            </a-tooltip>
+        </template>
+        <a-input v-model.trim="inbound.stream.reality.target"></a-input>
+    </a-form-item>
+    <a-form-item>
+        <template slot="label">
+            <a-tooltip>
+                <template slot="title">
+                    <span>切换到下一个伪装域名（目标与 SNI 一起换）</span>
+                </template> SNI <a-icon @click="cycleRealityDomain" type="sync"></a-icon>
+            </a-tooltip>
+        </template>
+        <a-input v-model.trim="inbound.stream.reality.serverNames"></a-input>
+    </a-form-item>
+    <!-- apex24: cycle list moved INLINE beside the button (user
+         2026-10-27 07:05: the old multi-line block below the button
+         took ~8 lines in the middle of the form and pushed the
+         scanner down). One flex row, no separate block: the button
+         stays fixed, the list is a single truncated line next to it
+         (ellipsis, never wraps, never overflows on narrow phone
+         screens); the full 30-domain list + behaviour note lives in
+         the title tooltip. Cycle behaviour unchanged: one click
+         moves to the next domain, Target + SNI change together,
+         existing inbounds unaffected. -->
+    <a-form-item label='伪装域名循环'>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;">
+            <a-button type="primary" @click="cycleRealityDomain" style="flex-shrink: 0;">切换下一个伪装域名</a-button>
+            <span title="30 域名循环（非 CF、不国内解析）：www.cam.ac.uk、www.ed.ac.uk、www.utoronto.ca、www.harvard.edu、www.usc.edu、www.georgetown.edu、www.hmc.edu、www.titech.ac.jp、www.cisco.com、www.nokia.com、www.hoyoverse.com、www.lovelive-anime.jp、www.revolve.com、www.samsung.com、www.oracle.com、www.intel.com、www.adobe.com、www.dell.com、store.steampowered.com、www.nvidia.com、www.lenovo.com、www.hp.com、www.ibm.com、www.ea.com、www.blizzard.com、www.canon.com、www.asus.com、www.nikon.com、www.toyota.com、www.lg.com。点一次换下一个，目标与 SNI 一起换；已有入站不受影响。" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #888; font-size: 12px;">30域名：cam、ed、utoronto、harvard、usc、georgetown、hmc、titech、cisco、nokia、hoyoverse、lovelive-anime、revolve、samsung、oracle、intel、adobe、dell、steam、nvidia、lenovo、hp、ibm、ea、blizzard、canon、asus、nikon、toyota、lg</span>
+        </div>
+    </a-form-item>
+    <!-- v38: direct pick (user 2026-10-28: cycling one by one to cam
+         took half a day). One tap picks any of the 30 domains:
+         Target + SNI change together and the scanner rescans it,
+         exactly like a cycle step but without wrapping through
+         the whole list. Cycle button kept for one-step browsing. -->
+    <a-form-item label='直接选伪装域名'>
+        <a-select :value="realityTargetDomain()" @change="selectRealityDomain" :style="{ width: '100%' }"
+            :dropdown-class-name="themeSwitcher.currentTheme" placeholder="点开直接选，不用一个一个往后刷">
+            <a-select-option v-for="d in realityCycleDomains()" :key="d" :value="d">[[ d ]]</a-select-option>
+        </a-select>
+    </a-form-item>
+    <!-- apex23: single scan entry. The cycle-row 扫描 button was
+         removed per user 2026-10-27 06:59 (it duplicated this
+         scanner). This section is therefore always rendered, not
+         gated on realityScannerVisible (which only the removed
+         cycle-row button ever set to true, so gating it would have
+         hidden scanning entirely). Only a domain input + one 扫描
+         remains: type a domain, or leave blank to fall back to
+         Target/SNI; a single scan opens the detail popup directly;
+         there is no results table and no find-target. -->
+    <a-form-item label='REALITY 目标扫描器'>
+        <a-input id="reality-scanner-input" v-model.trim="inModal.realityScannerQuery" placeholder="手动输入要检测的域名，如 www.samsung.com"></a-input>
+        <a-button type="primary" @click="scanRealityTargets" :loading="inModal.realityScannerLoading" style="margin-top: 6px;">REALITY 目标扫描器</a-button>
+        <div v-if="inModal.realityScannerNote" style="margin-top: 6px; color: #888;">[[ inModal.realityScannerNote ]]</div>
+        <!-- Detail popup, matched to his panel's card exactly: dark
+             green card, green check + 可用 header, then the 8 rows in
+             his order. No title line, no note inside the card; the
+             使用 / 关闭 buttons sit BELOW the card, not in it, so the
+             card itself is the screenshot. Values are live TLS dial
+             results, never hardcoded (cloudflare in his screenshot is
+             example only; the scanned domain's own cert shows here).
+             apex25 exception (user 2026-10-27 07:13: 加在绿色框里面):
+             for a CF CDN domain the CF warning line IS inside the
+             card, below the 8 rows, in red bold — the only reason
+             shown inside the card; all other failure reasons stay
+             below the card as before. -->
+        <div v-if="inModal.realityScannerDetail" style="margin-top: 10px;">
+            <div style="background: #1e3327; border-radius: 8px; padding: 16px 18px; color: #e8e8e8; line-height: 1.9;">
+                <div style="display: flex; align-items: center; margin-bottom: 8px;">
+                    <span v-if="inModal.realityScannerDetail.status === '可用'" style="display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: #2ea44f; color: #fff; font-size: 16px; margin-right: 10px;">✓</span>
+                    <span v-else style="display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: #c0392b; color: #fff; font-size: 16px; margin-right: 10px;">✗</span>
+                    <span style="font-size: 16px;">[[ inModal.realityScannerDetail.status ]]</span>
+                </div>
+                <div><span style="color: #9a9a9a;">使用的SNI：</span>[[ inModal.realityScannerDetail.sni ]]</div>
+                <div><span style="color: #9a9a9a;">TLS：</span>[[ inModal.realityScannerDetail.tls ]]</div>
+                <div><span style="color: #9a9a9a;">ALPN：</span>[[ inModal.realityScannerDetail.alpn ]]</div>
+                <div><span style="color: #9a9a9a;">密钥交换：</span>[[ inModal.realityScannerDetail.keyExchange ]]</div>
+                <div><span style="color: #9a9a9a;">证书：</span>[[ inModal.realityScannerDetail.certificate ]]</div>
+                <div><span style="color: #9a9a9a;">证书有效期至：</span>[[ inModal.realityScannerDetail.certExpiry ]]</div>
+                <div><span style="color: #9a9a9a;">证书链：</span>[[ inModal.realityScannerDetail.certChain ]]</div>
+                <div><span style="color: #9a9a9a;">延迟：</span>[[ inModal.realityScannerDetail.latencyMs ]] ms</div>
+                <div v-if="inModal.realityScannerDetail.isCloudflare" style="color: #ff6b6b; font-weight: bold; margin-top: 6px;">⚠ 套了 Cloudflare CDN，不合格</div>
+            </div>
+            <div v-if="inModal.realityScannerDetail.reason" style="color: #c00; margin-top: 4px;">[[ inModal.realityScannerDetail.reason ]]</div>
+            <a-button size="small" type="primary" :disabled="inModal.realityScannerDetail.status !== '可用'" @click="useRealityScannerTarget(inModal.realityScannerDetail.domain)" style="margin-top: 6px;">使用</a-button>
+            <a-button size="small" @click="inModal.realityScannerDetail = null" style="margin-top: 6px; margin-left: 6px;">关闭</a-button>
+        </div>
+    </a-form-item>
+    <a-form-item label='Max Time Diff (ms)'>
+        <a-input-number v-model.number="inbound.stream.reality.maxTimediff" :min="0"></a-input-number>
+    </a-form-item>
+    <a-form-item label='Min Client Ver'>
+        <a-input v-model.trim="inbound.stream.reality.minClientVer"></a-input>
+    </a-form-item>
+    <a-form-item label='Max Client Ver'>
+        <a-input v-model.trim="inbound.stream.reality.maxClientVer"></a-input>
+    </a-form-item>
+    <a-form-item>
+        <template slot="label">
+            <a-tooltip>
+                <template slot="title">
+                    <span>{{ i18n "reset" }}</span>
+                </template> Short IDs <a-icon @click="inbound.stream.reality.shortIds = RandomUtil.randomShortIds()"
+                    type="sync"></a-icon>
+            </a-tooltip>
+        </template>
+        <a-textarea v-model.trim="inbound.stream.reality.shortIds"></a-textarea>
+    </a-form-item>
+    <a-form-item label='SpiderX'>
+        <a-input v-model.trim="inbound.stream.reality.settings.spiderX"></a-input>
+    </a-form-item>
+    <a-form-item label='{{ i18n "pages.inbounds.publicKey" }}'>
+        <a-textarea v-model="inbound.stream.reality.settings.publicKey"></a-textarea>
+    </a-form-item>
+    <a-form-item label='{{ i18n "pages.inbounds.privatekey" }}'>
+        <a-textarea v-model="inbound.stream.reality.privateKey"></a-textarea>
+    </a-form-item>
+    <a-form-item label=" ">
+        <a-button type="primary" icon="import" @click="getNewX25519Cert">Get New Cert（随机获取新证书）</a-button>
+    </a-form-item>
+    <a-form-item label="mldsa65 Seed">
+        <a-textarea v-model="inbound.stream.reality.mldsa65Seed"></a-textarea>
+    </a-form-item>
+    <a-form-item label="mldsa65 Verify">
+        <a-textarea v-model="inbound.stream.reality.settings.mldsa65Verify"></a-textarea>
+    </a-form-item>
+    <a-form-item label=" ">
+        <a-button type="primary" icon="import" @click="getNewmldsa65">Get New Seed（获取Mldsa65数值）</a-button>
+    </a-form-item>
+</template>
+{{end}}
