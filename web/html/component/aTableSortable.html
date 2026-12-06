@@ -99,6 +99,12 @@
       this.$memoSort = {};
       // apex64-longpress: 长按待触发状态（定时器 + 起点 + 行下标）。
       this.$longPress = { timer: null, startX: 0, startY: 0, index: null };
+      // apex66-drag-fix: touchmove 节流状态（时间戳 + 待处理的触点）。
+      this.$touchMoveRaf = { last: 0, x: 0, y: 0, pending: false };
+      // apex66-drag-smooth: 触屏拖动标记。触屏拖动时列表不重排
+      // （重排会让整个 Ant 表每帧重渲染，是卡顿主因），只高亮
+      // 落点行；松手时才一次性发 onsort 重排。鼠标 DnD 不受影响。
+      this.$isTouchDrag = false;
     },
     methods: {
       isDragging() {
@@ -108,7 +114,11 @@
       resetSortableIndex(e, index) {
         this.sortingElementIndex = null;
         this.newElementIndex = null;
+        this.$isTouchDrag = false;
         this.$memoSort = {};
+        // apex66-drag-smooth: 触屏拖动时落点高亮是直接改 DOM class
+        // 加上去的（不走 Vue 重渲染），拖完要清掉，免得残留。
+        this.clearTouchDropHighlight();
       },
       setCurrentSortableIndex(e, index) {
         this.sortingElementIndex = index;
@@ -161,6 +171,7 @@
         if (this.isDragging()) {
           return;
         }
+        this.$isTouchDrag = true;
         this.sortingElementIndex = index;
         this.newElementIndex = null;
         document.addEventListener('touchmove', this.touchMoveHandler, { passive: false });
@@ -172,6 +183,12 @@
         document.removeEventListener('touchend', this.touchEndHandler);
         document.removeEventListener('touchcancel', this.touchCancelHandler);
       },
+      // apex66-drag-fix: touchmove 节流改用时间戳（不用 rAF）。
+      // 之前用 requestAnimationFrame 节流，但在用户手机浏览器上
+      // 触屏拖动时 rAF 不触发，落点永远不更新、松手时 newIndex
+      // 还是 null，重排直接被 reorderClients 拦掉，拖了也没效果。
+      // 改成每 16ms 最多算一次（时间戳可靠），松手时再把最后
+      // 一个待处理触点算掉，保证落点一定有值。
       touchMoveHandler(e) {
         if (!this.isDragging()) {
           return;
@@ -181,7 +198,23 @@
         if (!touch) {
           return;
         }
-        const row = findParentRowElement(document.elementFromPoint(touch.clientX, touch.clientY));
+        this.$touchMoveRaf.x = touch.clientX;
+        this.$touchMoveRaf.y = touch.clientY;
+        const now = Date.now();
+        if (this.$touchMoveRaf.last && now - this.$touchMoveRaf.last < 16) {
+          this.$touchMoveRaf.pending = true;
+          return;
+        }
+        this.$touchMoveRaf.last = now;
+        this.$touchMoveRaf.pending = false;
+        this.processTouchMove();
+      },
+      processTouchMove() {
+        this.$touchMoveRaf.pending = false;
+        if (!this.isDragging()) {
+          return;
+        }
+        const row = findParentRowElement(document.elementFromPoint(this.$touchMoveRaf.x, this.$touchMoveRaf.y));
         if (!row) {
           return;
         }
@@ -195,20 +228,55 @@
         }
         const currentIndex = this.sortingElementIndex;
         if (index === currentIndex) {
-          this.newElementIndex = null;
+          if (this.newElementIndex !== null) {
+            this.newElementIndex = null;
+          }
+          // apex66-drag-smooth: 手指回到被拖行上，落点清空，
+          // 高亮也清掉。
+          this.clearTouchDropHighlight();
           return;
         }
         const rect = row.getBoundingClientRect();
-        const offsetTop = touch.clientY - rect.top;
-        if (offsetTop < rect.height / 2) {
-          this.newElementIndex = Math.max(index - 1, 0);
-        } else {
-          this.newElementIndex = index;
+        const offsetTop = this.$touchMoveRaf.y - rect.top;
+        const newIndex = offsetTop < rect.height / 2 ? Math.max(index - 1, 0) : index;
+        if (newIndex !== this.newElementIndex) {
+          this.newElementIndex = newIndex;
+          // apex66-drag-smooth: 落点高亮直接改 DOM class，不触
+          // 发 Vue 重渲染（records 在触屏拖动时返回原列表）。
+          this.updateTouchDropHighlight(newIndex);
         }
+      },
+      // apex66-drag-smooth: 触屏拖动落点高亮——直接改 DOM 行的
+      // class，不经过 Vue。Vue 重渲染整张 Ant 表是卡顿主因；
+      // 这里只动 classList，便宜，手指到哪高亮跟到哪。
+      updateTouchDropHighlight(newIndex) {
+        if (!this.$el || !this.$el.querySelectorAll) {
+          return;
+        }
+        const rows = this.$el.querySelectorAll('tr[data-sort-index]');
+        rows.forEach((r) => {
+          const i = parseInt(r.getAttribute('data-sort-index'), 10);
+          if (i === newIndex) {
+            r.classList.add('dragging');
+          } else {
+            r.classList.remove('dragging');
+          }
+        });
+      },
+      clearTouchDropHighlight() {
+        if (!this.$el || !this.$el.querySelectorAll) {
+          return;
+        }
+        this.$el.querySelectorAll('tr.dragging').forEach((r) => r.classList.remove('dragging'));
       },
       touchEndHandler(e) {
         this.removeTouchListeners();
         if (this.isDragging()) {
+          // apex66-drag-fix: 松手时把最后攒着没算的触点算掉，
+          // 保证落点一定有值，否则 onsort 带 null 直接被拦掉。
+          if (this.$touchMoveRaf && this.$touchMoveRaf.pending) {
+            this.processTouchMove();
+          }
           this.$emit('onsort', this.sortingElementIndex, this.newElementIndex);
         }
         this.resetSortableIndex(e);
@@ -217,7 +285,7 @@
         this.removeTouchListeners();
         this.resetSortableIndex(e);
       },
-      // apex64-longpress: 手机长按行任意位置拖动（约 400ms 后进入拖动）。
+      // apex64-longpress: 手机长按行任意位置拖动（约 300ms 后进入拖动）。
       // 手柄列已去掉（占空间），行上空白/名字/备注等任意位置长按即可
       // 拖，不用再抓小手柄。约束：
       // - 行内可点元素（···菜单、信息按钮、开关、图标按钮等）不触发，
@@ -266,7 +334,7 @@
             try { navigator.vibrate(15); } catch (err) { /* 忽略 */ }
           }
           this.beginTouchSort(null, index);
-        }, 400);
+        }, 300);
       },
       rowTouchMoveHandler(e, index) {
         if (!this.$longPress || !this.$longPress.timer) {
@@ -297,7 +365,12 @@
           ...parentMethodResult,
           attrs: {
             ...(parentMethodResult?.attrs || {}),
-            draggable: true,
+            // apex66-drag-fix: 手机上（longPressDrag=true）行不能带
+            // draggable=true——移动端浏览器会把长按当成原生 HTML5 拖拽
+            // 的开始，劫持/吞掉 touch 事件，导致长按拖动根本触发不了，
+            // 拖到哪都没反应。手机只用长按触屏拖动，不用 HTML5 DnD，
+            // 所以这里关掉；桌面端（longPressDrag=false）保留，走鼠标 DnD。
+            draggable: !this.longPressDrag,
             // apex63-touch: 触屏拖拽时用 elementFromPoint 找行，
             // 靠这个属性把 DOM 行映射回它在当前页列表里的下标。
             'data-sort-index': index,
@@ -308,7 +381,7 @@
             dragend: (e) => this.dragStopHandler(e, index),
             dragover: (e) => this.dragOverHandler(e, index),
             // apex64-longpress: 行级触屏监听（只在开启长按拖动时挂）。
-            // touchstart 不 preventDefault，页面正常滚动；长按 400ms
+            // touchstart 不 preventDefault，页面正常滚动；长按 300ms
             // 后才进入拖动、由 document 级 touchmove 锁定滚动。
             ...(this.longPressDrag ? {
               touchstart: (e) => this.rowTouchStartHandler(e, index),
@@ -329,6 +402,14 @@
       records() {
         const newIndex = this.newElementIndex;
         const currentIndex = this.sortingElementIndex;
+        // apex66-drag-smooth: 触屏拖动时列表不重排。之前每算出一个
+        // 新落点就让 records 重算、Ant 表整表重渲染（13 行 ×
+        // tooltip/badge/popover），主线程被堵，拖起来一顿一顿。
+        // 现在拖动中只记 newIndex、落点高亮直接改 DOM class，
+        // 松手发 onsort 时再一次性重排。鼠标 DnD 仍走重排。
+        if (this.$isTouchDrag) {
+          return this.dataSource;
+        }
         if (!this.isDragging() || newIndex === null || currentIndex === newIndex) {
           return this.dataSource;
         }
@@ -397,7 +478,7 @@
      位置拖动。手柄图标（.sortable-icon）仍留在桌面端 actions 列与
      路由规则表，touch-action: none 让从手柄起的手势不被浏览器当
      作滚动接管。长按拖动的表（.long-press-sort）禁文本选中与系
-     统长按菜单，免得 400ms 长按时选词弹窗抢手势；只作用于开启
+     统长按菜单，免得 300ms 长按时选词弹窗抢手势；只作用于开启
      长按拖动的表，不影响路由规则表。 */
   .sortable-icon {
     touch-action: none;
@@ -430,7 +511,9 @@
   .ant-table-is-sorting .dragging {
     opacity: 1;
     box-shadow: 1px -2px 2px #008771;
-    transition: all 0.2s;
+    /* apex66-drag-smooth: 去掉 0.2s 过渡——每动一下都动画 200ms，
+       手指到哪高亮都慢半拍，看着就滞后。改成立即响应。 */
+    transition: none;
   }
 
   .ant-table-is-sorting .dragging .ant-table-row-index {

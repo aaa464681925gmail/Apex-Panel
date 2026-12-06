@@ -451,6 +451,34 @@
             },
 
             async toggleRule(record, checked) {
+                // apex66-realm-toggle: 未托管规则没有 ID，直接调 /toggle
+                // 会报“操作失败：缺少 ID”（RN 的 2 条就是未托管）。
+                // 未托管先收编为托管（带上新开关状态），托管走原 toggle。
+                if (!record.managed) {
+                    const body = {
+                        remark: record.remark,
+                        listenIp: record.listenIp,
+                        listenPort: record.listenPort,
+                        remoteHost: record.remoteHost,
+                        remotePort: record.remotePort,
+                        protocol: record.protocol || 'both',
+                        transport: record.transport || 'plain',
+                        sni: record.sni || '',
+                        wsHost: record.wsHost || '',
+                        wsPath: record.wsPath || '/',
+                        insecure: record.insecure !== false,
+                        nodeLink: record.nodeLink || '',
+                        enable: checked,
+                        oldListen: record.listen || ''
+                    };
+                    const msg = await HttpUtil.post('/panel/api/realm/adopt', body);
+                    if (msg.success) {
+                        this.getList();
+                    } else {
+                        record.enable = !checked;
+                    }
+                    return;
+                }
                 const msg = await HttpUtil.post('/panel/api/realm/toggle', { id: record.ID, enable: checked });
                 if (msg.success) {
                     this.getList();
