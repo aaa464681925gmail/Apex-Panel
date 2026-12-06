@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================================
-# Apex Panel v65 安装脚本（一键新建节点版）
+# Apex Panel v66 安装脚本（一键新建节点版）
 # 基础：官方 X-Panel install.sh 的免费版流程（xeefei/x-panel）
 # 改动说明（只改安装来源与版本锁定）：
 # 1. 面板版本固定为 v26.4.25，不再去 GitHub API 取最新版。
@@ -19,7 +19,7 @@
 # 7. 随包内置 tcpfit v0.5.9（本仓库 tcpfit.sh）：下载后按固定 SHA256
 # 校验，装到 /usr/local/x-ui/tcpfit.sh，菜单 26 离线调用，默认关闭其
 # 匿名运行计数。tcpfit 版本跟随本仓库发版更新，机器上不各自自更新。
-# 改版二进制来源不变，仍为本仓库 v65。
+# 改版二进制来源不变，仍为本仓库 v66。
 # 8. 菜单 27「Realm 中转」不再随包内置脚本（旧版内置的 EZrealm 已移除）：
 # 运行时直接从 realm-xwPF 官方仓库（zywe03/realm-xwPF）获取 xwPF.sh
 # 并运行，其自安装到 /usr/local/bin（pf 命令）。xwPF 的 realm 落盘
@@ -117,7 +117,7 @@
 # 24. v59 同名跨入站流量归属修复 + 客户端流量倍率 + 单节点导出带流量 + 超量限速修复——(1) 同名客户端跨入站流量串入站修复：发往 xray 的邮箱自动加后缀“原邮箱#入站id”，xray 按带后缀邮箱分别记账，面板/订阅/链接仍显示原名，client-guard 同步更新；(2) 客户端流量倍率 trafficMultiplier：客户端编辑页新增「流量倍率」输入框，默认 1，允许小数，同步写库时增量 × 倍率后累加，面板显示、超量判定、guard 全自动用乘过的值，入站总量不乘，只影响设置之后的新流量；(3) 单节点导出 remark 带流量：单个节点导出链接/二维码的 remark 带上已用/总量，如“[已用15.79G/共15G]”，只改导出 remark，不动库；(4) 超量限速修复：超量禁用改为只有 quotaThrottle 显式 false 才禁用，true（或缺失默认开）跳过留给 guard 限速，面板独立限速与超量限速开关双向互斥。构建 musl 静态。本脚本钉版更新至 v59。
 # 25. v62 同名跨入站开关修复 + 手动改流量 + 设备 IP 任务 + 删重名 + 封禁竞态 + connmap-collector 支持 IPv6——(1) 同名跨入站开关修复；(2) 手动改流量不再清零其他入站；(3) 设备 IP 任务修复（H4/H2/M1）；(4) 删重名不再造僵尸（H5/M3/M5）；(5) 封禁竞态修复 + 按小时清理日志；(6) connmap-collector 支持 IPv6。本脚本钉版更新至 v62。
 # 26. v63 Realm 空白页 + 拖动排序 + 触屏拖拽 + 未托管规则改删 + 导出节点——(1) Realm 空白页修复；(2) 拖动排序后端修复与手机触屏拖拽；(3) Realm 更新按钮；(4) 一键导出转发节点与目标节点链接自动填；(5) 未托管规则可见、可编辑、可删除；(6) 客户端菜单手机端紧凑；(7) Realm 配置弹窗深色模式修复；(8) Realm 配置路径修复。本脚本钉版更新至 v63。
-# 27. v65 客户端行长按任意位置拖动 + 手柄列去掉——(1) 手机上长按客户端行任意位置约 400ms 进入拖动，松手保存；(2) 移动端手柄列删除，客户端列加宽；(3) 长按不误触行内按钮与页面滚动；(4) 长按拖动只开在客户端表。本脚本钉版更新至 v65。
+# 27. v65 客户端行长按任意位置拖动 + 手柄列去掉——(1) 手机上长按客户端行任意位置约 400ms 进入拖动，松手保存；(2) 移动端手柄列删除，客户端列加宽；(3) 长按不误触行内按钮与页面滚动；(4) 长按拖动只开在客户端表。本脚本钉版更新至 v66。
 # 5. 保留官方 config_after_install() 的设账号流程：
 # 选 y 依次设用户名、密码、面板端口、访问路径；
 # 选 n 且全新安装时打印随机账号密码路径，之后可用 x-ui
@@ -126,7 +126,7 @@
 # 若服务器开了防火墙，记得放行所建 Hysteria2 端口的 UDP。
 # 用法（与官方命令同格式，一行）：
 # bash <(curl -Ls https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/install.sh)
-# 注意：改版二进制放在本仓库的 v65 里不会像临时文件链接那样过期。
+# 注意：改版二进制放在本仓库的 v66 里不会像临时文件链接那样过期。
 # ==========================================================
 
 red='\033[0;31m'
@@ -140,8 +140,8 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v65/x-ui"
-MOD_BIN_SHA256="71726af2de5d8a75c20ca04eedb01ccd87f50307e73127874c8144ec3c937b94"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v66/x-ui"
+MOD_BIN_SHA256="e326d75ccbc1353838c2dedddeb77987830a383118e3bd930e7ddcd829ab4224"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
@@ -389,7 +389,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v65 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v66 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
