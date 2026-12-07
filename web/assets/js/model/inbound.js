@@ -2920,7 +2920,7 @@ Inbound.ShadowsocksSettings.Shadowsocks = class extends XrayCommonClass {
     }
     
     toJson() {
-        return {
+        const obj = {
             method: this.method,
             password: this.password,
             email: this.email,
@@ -2939,6 +2939,11 @@ Inbound.ShadowsocksSettings.Shadowsocks = class extends XrayCommonClass {
             created_at: this.created_at,
             updated_at: this.updated_at,
         };
+        // apex67: SS 客户端 method 为空时不写入。空 method 会随客户端存进库，
+        // 再被写进 xray 配置，xray 会把空 method 当成无效加密方式，导致该客户
+        // 端无法认证、连接被 reset。省略后客户端继承入站的 method。
+        if (!obj.method) delete obj.method;
+        return obj;
     }
 
     static fromJson(json = {}) {

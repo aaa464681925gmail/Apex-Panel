@@ -312,8 +312,14 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 				if password, ok := c["password"]; ok {
 					xrayClient["password"] = password
 				}
+				// apex67: 只复制非空 method。库里已有客户端存了空 method（新建
+				// 或点圈换密码时面板写进的），空 method 进 xray 配置会被当成无
+				// 效加密方式，导致该客户端无法认证、连接被 reset。跳过空值后客
+				// 户端继承入站的 method。
 				if method, ok := c["method"]; ok {
-					xrayClient["method"] = method
+					if ms, ok2 := method.(string); ok2 && ms != "" {
+						xrayClient["method"] = method
+					}
 				}
 				// v13: Hysteria2 clients carry auth, not a UUID id. Xray-core's
 				// hysteria server validates by settings.clients[].auth, so the
