@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================================
-# Apex Panel v67 安装脚本（一键新建节点版）
+# Apex Panel v68 安装脚本（一键新建节点版）
 # 基础：官方 X-Panel install.sh 的免费版流程（xeefei/x-panel）
 # 改动说明（只改安装来源与版本锁定）：
 # 1. 面板版本固定为 v26.4.25，不再去 GitHub API 取最新版。
@@ -19,7 +19,7 @@
 # 7. 随包内置 tcpfit v0.5.9（本仓库 tcpfit.sh）：下载后按固定 SHA256
 # 校验，装到 /usr/local/x-ui/tcpfit.sh，菜单 26 离线调用，默认关闭其
 # 匿名运行计数。tcpfit 版本跟随本仓库发版更新，机器上不各自自更新。
-# 改版二进制来源不变，仍为本仓库 v67。
+# 改版二进制来源不变，仍为本仓库 v68。
 # 8. 菜单 27「Realm 中转」不再随包内置脚本（旧版内置的 EZrealm 已移除）：
 # 运行时直接从 realm-xwPF 官方仓库（zywe03/realm-xwPF）获取 xwPF.sh
 # 并运行，其自安装到 /usr/local/bin（pf 命令）。xwPF 的 realm 落盘
@@ -118,6 +118,7 @@
 # 25. v62 同名跨入站开关修复 + 手动改流量 + 设备 IP 任务 + 删重名 + 封禁竞态 + connmap-collector 支持 IPv6——(1) 同名跨入站开关修复；(2) 手动改流量不再清零其他入站；(3) 设备 IP 任务修复（H4/H2/M1）；(4) 删重名不再造僵尸（H5/M3/M5）；(5) 封禁竞态修复 + 按小时清理日志；(6) connmap-collector 支持 IPv6。本脚本钉版更新至 v62。
 # 26. v63 Realm 空白页 + 拖动排序 + 触屏拖拽 + 未托管规则改删 + 导出节点——(1) Realm 空白页修复；(2) 拖动排序后端修复与手机触屏拖拽；(3) Realm 更新按钮；(4) 一键导出转发节点与目标节点链接自动填；(5) 未托管规则可见、可编辑、可删除；(6) 客户端菜单手机端紧凑；(7) Realm 配置弹窗深色模式修复；(8) Realm 配置路径修复。本脚本钉版更新至 v63。
 # 27. v65 客户端行长按任意位置拖动 + 手柄列去掉——(1) 手机上长按客户端行任意位置约 400ms 进入拖动，松手保存；(2) 移动端手柄列删除，客户端列加宽；(3) 长按不误触行内按钮与页面滚动；(4) 长按拖动只开在客户端表。本脚本钉版更新至 v67。
+# 28. v68 client-guard 超量限速长连接修复 + guard 源码入仓——(1) 超量触发限速/断网时，guard 杀掉该客户端已有的大流量长连接（四条件保守归属防误伤：xray 出站、单连接≥200MiB、15 秒内活跃、对端在该客户端近 30 分钟目的地内），逼重连走限速出口，堵住长连接绕过限速（曾有客户端超 15G 限额后长连接全速跑到 97G）；(2) guard 源码正式提交进本仓库 guard/ 目录，guard-bundle 改从源码打包并钉到 v68（此前钉 v62 旧包，新装机器带的是无修复版）。面板代码无功能改动，仅版本号。本脚本钉版更新至 v68。
 # 5. 保留官方 config_after_install() 的设账号流程：
 # 选 y 依次设用户名、密码、面板端口、访问路径；
 # 选 n 且全新安装时打印随机账号密码路径，之后可用 x-ui
@@ -126,7 +127,7 @@
 # 若服务器开了防火墙，记得放行所建 Hysteria2 端口的 UDP。
 # 用法（与官方命令同格式，一行）：
 # bash <(curl -Ls https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/install.sh)
-# 注意：改版二进制放在本仓库的 v67 里不会像临时文件链接那样过期。
+# 注意：改版二进制放在本仓库的 v68 里不会像临时文件链接那样过期。
 # ==========================================================
 
 red='\033[0;31m'
@@ -140,13 +141,13 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v67/x-ui"
-MOD_BIN_SHA256="7edc6417063e82c620ba5db3974a5ed1a1d8decd5aae41adb06b815be914108a"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v68/x-ui"
+MOD_BIN_SHA256="e7455d4a96b47121eb62fc483d051d75c9d1621c37a28637bac3a721e13aa161"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v62/guard-bundle.tar.gz"
-GUARD_SHA256="c4f338961ea4a3cc8497d4798d5d8cddaf91c1e7f355f81dd0fefe0467925737"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v68/guard-bundle.tar.gz"
+GUARD_SHA256="5b2bc8b7ddb7262fd962f07516141a749f019af1a546408634b1ee2466dd91e6"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）
@@ -389,7 +390,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v67 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v68 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
