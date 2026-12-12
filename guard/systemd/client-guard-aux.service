@@ -1,0 +1,12 @@
+[Unit]
+Description=Client-guard throttle relay (aux xray)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/x-ui/bin/xray-linux-amd64 run -config /opt/client-guard/aux.json
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+{
+ "defaultDailyGB": 20,
+ "defaultQuotaKBs": 1024,
+ "overrides": {}
+}
