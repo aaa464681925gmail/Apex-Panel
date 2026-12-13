@@ -10,7 +10,7 @@
 - `disable-watchdog.py`：禁用看门狗，装到 `/usr/local/bin/`。
 - `config.json`：默认配置模板，装到 `/etc/client-guard/config.json`
   （已存在时安装脚本不覆盖）。
-- `aux.json`：节流出口 xray 配置模板，装到 `/opt/client-guard/aux.json`
+- `guard-aux.json`：节流出口 xray 配置模板，打包进 bundle 时改名为 `opt/client-guard/aux.json`（仓库里不能叫 aux.json，aux 是 Windows 保留文件名，会让 Windows CI checkout 失败）
   （已存在时不覆盖，运行时由 client-guard 按档位重写）。
 - `systemd/`：三个服务单元 client-guard / client-guard-aux /
   disable-watchdog。
