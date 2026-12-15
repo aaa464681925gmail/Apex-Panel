@@ -148,7 +148,7 @@ XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
 GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v69/guard-bundle.tar.gz"
-GUARD_SHA256="bfa77e29c096cc07a336ede09d7b38ba37648167fe0a9da2665896e2883dad1f"
+GUARD_SHA256="2f4ae81f79cf557e71af2f34339bb71127ff4ac14106866e3b91b9231e294d24"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）

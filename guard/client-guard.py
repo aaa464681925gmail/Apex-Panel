@@ -786,12 +786,11 @@ def cycle(st):
                     api_remove_rule(tag)
                 api_add_rule(tag, itag, email, otag)
                 log("throttle ON: %s -> %d KB/s" % (key, kbs))
-                if not clients[key]["speedLimit"]:
-                    kill_bulk_conns(key, email, "throttle",
-                                    set(port_by_inbound.values()))
-                    st["killWatch"][key] = {
-                        "until": time.time() + KILL_WATCH_SECONDS,
-                        "rounds": 0, "kbs": kbs}
+                kill_bulk_conns(key, email, "throttle",
+                                set(port_by_inbound.values()))
+                st["killWatch"][key] = {
+                    "until": time.time() + KILL_WATCH_SECONDS,
+                    "rounds": 0, "kbs": kbs}
             except Exception as e:
                 # one flaky adrules must not abort the whole cycle (it used
                 # to skip the tail rules and the user-reconcile below)
@@ -846,12 +845,12 @@ def cycle(st):
     # the transition cycle.
     def over_cap_growth(key, kbs):
         cap_bytes = max(kbs, 0) * 1024 * POLL
-        return deltas.get(key, 0) > max(cap_bytes * 3, 3 * 1024 * 1024)
+        return deltas.get(key, 0) > cap_bytes * 13 // 10 + 2 * 1024 * 1024
 
     for key, kbs in desired.items():
         c = clients.get(key)
-        if c is None or c["speedLimit"]:
-            continue  # all-day cap clients are shaped from the start
+        if c is None:
+            continue
         if key not in st["killWatch"] and over_cap_growth(key, kbs):
             log("kill-bulk re-arm %s: capped at %d KB/s but growing "
                 "%.0f MiB/cycle" % (key, kbs, deltas.get(key, 0) / 1048576))
