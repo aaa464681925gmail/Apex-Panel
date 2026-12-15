@@ -147,8 +147,8 @@ MOD_BIN_SHA256="68176a8dc55c479b53f0bba0b406542107e9f22a6078614d0b87c00d78117680
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v68/guard-bundle.tar.gz"
-GUARD_SHA256="5b2bc8b7ddb7262fd962f07516141a749f019af1a546408634b1ee2466dd91e6"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v69/guard-bundle.tar.gz"
+GUARD_SHA256="bfa77e29c096cc07a336ede09d7b38ba37648167fe0a9da2665896e2883dad1f"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）

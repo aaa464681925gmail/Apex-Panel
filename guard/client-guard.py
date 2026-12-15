@@ -33,21 +33,29 @@ APISRV = "127.0.0.1:62789"
 POLL = 10
 GIB = 1024 ** 3
 ACCESS_LOG = "/usr/local/x-ui/access.log"
-# Bulk-connection kill (2026-12-12): routing rules / RemoveUser only affect
-# NEW connections; already-established bulk transfers keep full speed and
-# blow through the quota (RN client 11: throttled at 12:55, still ran to
-# 97.7 GiB). On throttle/disable transitions, kill the client's existing
-# bulk outbound sockets so reconnects land on the throttled outbound (or
-# get refused). Attribution is deliberately conservative so other clients
-# are untouched: a socket must (a) belong to the xray process, outbound,
+# Bulk-connection kill (2026-12-12, relaxed 2026-12-16): routing rules /
+# RemoveUser only affect NEW connections; already-established bulk
+# transfers keep full speed and blow through the quota (RN client 11:
+# throttled at 12:55, still ran to 97.7 GiB). On throttle/disable
+# transitions, kill the client's existing bulk outbound sockets so
+# reconnects land on the throttled outbound (or get refused).
+# Attribution: a socket must (a) belong to the xray process, outbound,
 # (b) have moved >= KILL_MIN_BYTES on this single connection, (c) be
 # actively transferring, and (d) peer with an IP the client itself
-# connected to recently (per access.log). Anything else is left alone.
-KILL_MIN_BYTES = 200 * 1024 * 1024
-KILL_ACTIVE_MS = 15000
-KILL_MAX = 32
-KILL_WATCH_SECONDS = 600
-KILL_WATCH_ROUNDS = 6
+# connected to recently (per access.log).
+# 2026-12-16 (RN inbound100 client12, cap 128 KB/s): the old 200 MiB
+# single-connection threshold + 6-round watch could not hold a client
+# rotating across many parallel connections -- each socket stayed under
+# 200 MiB, watch rounds ran out in ~1 minute, and traffic kept growing
+# 62-134 MiB/cycle at full speed. Threshold is now 1 MiB, the watch runs
+# until growth actually falls to near the cap, and any capped client
+# still growing far above its cap re-arms the kill every cycle (not only
+# on the throttle transition). Over quota means throttled, period.
+KILL_MIN_BYTES = 1 * 1024 * 1024
+KILL_ACTIVE_MS = 30000
+KILL_MAX = 64
+KILL_WATCH_SECONDS = 1800
+KILL_WATCH_ROUNDS = 180
 
 
 def log(msg):
@@ -285,7 +293,7 @@ _ACC_RE = re.compile(
     r"(?:tcp|udp):(\[[^\]]+\]|[^:\s]+):(\d+) \[.*\] email: (\S+)\s*$")
 
 
-def _client_dest_ips(live_em, minutes=30):
+def _client_dest_ips(live_em, minutes=120):
     """IPs this client connected to recently, from the xray access log.
 
     Domains are resolved locally; on a CDN the answer set may not contain
@@ -297,7 +305,7 @@ def _client_dest_ips(live_em, minutes=30):
         size = os.path.getsize(ACCESS_LOG)
         with open(ACCESS_LOG, "rb") as f:
             # access.log rotates by truncation; only the tail can be recent
-            f.seek(max(0, size - 8 * 1024 * 1024))
+            f.seek(max(0, size - 16 * 1024 * 1024))
             data = f.read().decode("utf-8", "ignore")
     except OSError:
         return set()
@@ -351,10 +359,8 @@ def kill_bulk_conns(key, live_em, reason, inbound_ports):
         r = subprocess.run(["ss", "-tinp", "state", "established"],
                            capture_output=True, text=True, timeout=15)
         lines = r.stdout.splitlines()
-        killed = 0
+        cands = []
         for i, line in enumerate(lines):
-            if killed >= KILL_MAX:
-                break
             if "xray" not in line or "users:((" not in line:
                 continue
             parts = line.split()
@@ -390,6 +396,12 @@ def kill_bulk_conns(key, live_em, reason, inbound_ports):
                        int(mt.group(1)) if mt else 10 ** 9)
             if idle > KILL_ACTIVE_MS:
                 continue  # big but idle: not what is blowing the quota
+            cands.append((moved, lhost, lport, phost, pport))
+        # largest first: drain the pre-throttle pool fastest, and if the
+        # cap on kills per round ever binds, the small fry wait a cycle
+        cands.sort(reverse=True)
+        killed = 0
+        for moved, lhost, lport, phost, pport in cands[:KILL_MAX]:
             kr = subprocess.run(
                 ["ss", "-K", "src", _ss_addr(lhost), "sport", "=", str(lport),
                  "dst", _ss_addr(phost), "dport", "=", str(pport)],
@@ -823,26 +835,48 @@ def cycle(st):
                 log("tail add failed for %s (%r); will retry next cycle" % (t, e))
         log("tail rules re-appended in order: %s" % tail_tags)
 
-    # bulk-kill watch: a just-throttled/disabled client whose traffic is
-    # still growing far above its cap has a surviving bulk connection
-    # (missed socket, parallel sockets under the threshold, reconnect
-    # race). Re-run the kill round a few times; stop once growth is in
-    # line with the cap. Same conservative attribution as the first round.
+    # bulk-kill watch: a throttled/disabled client whose traffic is still
+    # growing far above its cap has surviving pre-throttle connections
+    # (missed socket, many parallel sockets rotating under the old
+    # threshold, reconnect race). Keep killing every cycle until growth
+    # actually falls to near the cap -- the old 6-round watch gave up in
+    # ~1 minute while the client was still at full speed (2026-12-16).
+    # Any capped client still growing fast re-arms the watch even if it
+    # was throttled long ago, so enforcement does not depend on catching
+    # the transition cycle.
+    def over_cap_growth(key, kbs):
+        cap_bytes = max(kbs, 0) * 1024 * POLL
+        return deltas.get(key, 0) > max(cap_bytes * 3, 3 * 1024 * 1024)
+
+    for key, kbs in desired.items():
+        c = clients.get(key)
+        if c is None or c["speedLimit"]:
+            continue  # all-day cap clients are shaped from the start
+        if key not in st["killWatch"] and over_cap_growth(key, kbs):
+            log("kill-bulk re-arm %s: capped at %d KB/s but growing "
+                "%.0f MiB/cycle" % (key, kbs, deltas.get(key, 0) / 1048576))
+            st["killWatch"][key] = {"until": time.time() + KILL_WATCH_SECONDS,
+                                    "rounds": 0, "kbs": kbs}
+    for key in list(st.get("guardDisabled", {})):
+        if key not in st["killWatch"] and over_cap_growth(key, 0):
+            st["killWatch"][key] = {"until": time.time() + KILL_WATCH_SECONDS,
+                                    "rounds": 0, "kbs": 0}
     for key in list(st.get("killWatch", {})):
         w = st["killWatch"][key]
         c = clients.get(key)
         still_capped = key in desired or key in st.get("guardDisabled", {})
-        if c is None or not still_capped or time.time() > w["until"] \
-                or w["rounds"] >= KILL_WATCH_ROUNDS:
+        if c is None or not still_capped or w["rounds"] >= KILL_WATCH_ROUNDS:
             del st["killWatch"][key]
             continue
-        cap_bytes = max(w["kbs"], 0) * 1024 * POLL
-        if deltas.get(key, 0) > max(cap_bytes * 4, 50 * 1024 * 1024):
+        if over_cap_growth(key, w["kbs"]):
             w["rounds"] += 1
+            w["until"] = time.time() + KILL_WATCH_SECONDS
             log("kill-bulk watch %s: still growing %.0f MiB/cycle over cap, "
                 "round %d" % (key, deltas.get(key, 0) / 1048576, w["rounds"]))
             kill_bulk_conns(key, live_email(c["email"], c["inbound"]),
                             "watch", set(port_by_inbound.values()))
+        elif time.time() > w["until"]:
+            del st["killWatch"][key]
 
     # user-membership reconciliation: restore any enabled DB client that
     # vanished from live xray (guard/xray API desync). Guard-disabled clients
