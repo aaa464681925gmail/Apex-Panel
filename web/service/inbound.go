@@ -1065,9 +1065,10 @@ func withXrayEmail(client map[string]any, inboundId int) map[string]any {
 	return m
 }
 
-// v58 (bug 4/7): 入站 up/down 以 xray 入站统计为准（见 addInboundTraffic），
-// 客户端行只记归属可靠的增量；归属不可靠时增量只留在入站一级，不猜
-// 客户端行。无客户端的入站按 xray 入站增量计入 up/down，避免流量丢失。
+// v69: 入站 up/down 以名下客户端合计为准（见 reconcileInboundTraffic），
+// 每次同步后强制 入站 == 名下客户端之和。客户端行只记归属可靠的增量；
+// 归属不可靠时不猜客户端行，未归属残差只进 all_time（终身累计），
+// 不再留在入站 up/down 里累积漂移。
 func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraffics []*xray.ClientTraffic) (error, bool) {
 	var err error
 	db := database.GetDB()
@@ -1085,6 +1086,10 @@ func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraff
 		return err, false
 	}
 	err = s.addInboundTraffic(tx, inboundTraffics, perInbound)
+	if err != nil {
+		return err, false
+	}
+	err = s.reconcileInboundTraffic(tx)
 	if err != nil {
 		return err, false
 	}
@@ -1112,14 +1117,11 @@ func (s *InboundService) AddTraffic(inboundTraffics []*xray.Traffic, clientTraff
 	return nil, (needRestart0 || needRestart1 || needRestart2)
 }
 
-// v58 (bug 4/7): 入站 up/down 以 xray 入站统计为准（权威值），不再由
-// 归属后的客户端增量之和推导。归属只能错在客户端行一级（last-seen、
-// 现有行都可能是错的入站）；若入站总数也跟着归属走，错的入站会多记、
-// 对的入站会漏记，入站总数本身就错了。以 xray 为准时入站总数永远与
-// xray 一致；归属失败的增量只体现在“入站 − 名下客户端之和”的残差里，
-// 字节不丢、也不记错入站。xray 入站统计同时用于 all_time（终身累计）。
-// 无客户端行的入站也不再需要单独的回退分支：xray 有量就按 xray 记，
-// 残差逻辑统一覆盖。
+// v69: xray 入站增量只用于 all_time（终身累计，含未归属流量）。
+// 入站 up/down 先按 xray 增量累加、随后由 reconcileInboundTraffic
+// 强制对齐名下客户端合计，所以 up/down 最终以客户端合计为准，
+// 未归属残差不再留在入站一级累积（v58 设计已废弃：残差只增不减，
+// 入站永远比客户端合计大，用户要求两者对得上）。
 func (s *InboundService) addInboundTraffic(tx *gorm.DB, traffics []*xray.Traffic, perInbound map[int]inboundTrafficDelta) error {
 	covered := make(map[int]bool, len(traffics))
 	for _, traffic := range traffics {
@@ -1171,6 +1173,47 @@ func (s *InboundService) addInboundTraffic(tx *gorm.DB, traffics []*xray.Traffic
 		}).Error; err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// v69: 把每个入站的 up/down 强制对齐名下 client_traffics 合计。
+// 升级后第一个同步周期即消除历史漂移（无需数据迁移）；之后每周期
+// 强制相等，未归属残差不再累积。all_time 不动（终身累计仍含未
+// 归属流量）。无客户端行的入站 up/down 归零。入站 Total 限额此后
+// 按客户端合计判定（disableInvalidInbounds 在本函数之后运行）。
+func (s *InboundService) reconcileInboundTraffic(tx *gorm.DB) error {
+	var inbounds []model.Inbound
+	if err := tx.Model(&model.Inbound{}).Select("id", "up", "down").Find(&inbounds).Error; err != nil {
+		return err
+	}
+	type sumRow struct {
+		InboundId int
+		Up        int64
+		Down      int64
+	}
+	var sums []sumRow
+	if err := tx.Table("client_traffics").
+		Select("inbound_id, COALESCE(SUM(up),0) AS up, COALESCE(SUM(down),0) AS down").
+		Group("inbound_id").Scan(&sums).Error; err != nil {
+		return err
+	}
+	byInbound := make(map[int]sumRow, len(sums))
+	for _, r := range sums {
+		byInbound[r.InboundId] = r
+	}
+	for _, inb := range inbounds {
+		want := byInbound[inb.Id] // 无客户端行时零值
+		if inb.Up == want.Up && inb.Down == want.Down {
+			continue
+		}
+		if err := tx.Model(&model.Inbound{}).Where("id = ?", inb.Id).Updates(map[string]any{
+			"up":   want.Up,
+			"down": want.Down,
+		}).Error; err != nil {
+			return err
+		}
+		logger.Infof("v69-reconcile: inbound %d up %d->%d down %d->%d (aligned to client sum)", inb.Id, inb.Up, want.Up, inb.Down, want.Down)
 	}
 	return nil
 }
