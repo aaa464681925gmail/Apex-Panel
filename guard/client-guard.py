@@ -803,6 +803,34 @@ def cycle(st):
             except Exception as e:
                 log("throttle rule remove failed for %s (%r); will retry next cycle" % (tag, e))
 
+    # template-rule reorder: panel-template rules tagged guard-tpl-*
+    # (e.g. RN per-inbound google direct-v4) sit before the appended
+    # cg-* throttle rules and would let a capped client's google
+    # traffic bypass its throttle (2026-12-17, RN client 12 at
+    # 2531 KB/s vs 256 cap). Move them after the cg-* rules by
+    # removing and re-appending their bodies from config.json.
+    have_rules = api_rules()
+    order = list(have_rules)
+    cg_idx = [order.index(t) for t in order if t.startswith("cg-")]
+    tpl_tags = [t for t in order if t.startswith("guard-tpl-")]
+    if cg_idx and tpl_tags and min(order.index(t) for t in tpl_tags) < max(cg_idx):
+        try:
+            cfg = json.load(open("/usr/local/x-ui/bin/config.json"))
+            bodies = {r.get("ruleTag"): r for r in
+                      cfg.get("routing", {}).get("rules", [])
+                      if str(r.get("ruleTag", "")).startswith("guard-tpl-")}
+        except Exception:
+            bodies = {}
+        for t in tpl_tags:
+            if t not in bodies:
+                continue
+            try:
+                api_remove_rule(t)
+                api_add_tail_rule(t, bodies[t])
+                log("template rule %s moved after throttle rules" % t)
+            except Exception as e:
+                log("template rule move failed for %s (%r); will retry next cycle" % (t, e))
+
     # tail-rule maintenance: all cg-* throttle rules first, then the
     # guard tail rules in TAIL_RULES order. Any disorder is fixed by
     # removing the tail rules and re-appending them in order.
