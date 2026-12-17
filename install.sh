@@ -120,6 +120,7 @@
 # 27. v65 客户端行长按任意位置拖动 + 手柄列去掉——(1) 手机上长按客户端行任意位置约 400ms 进入拖动，松手保存；(2) 移动端手柄列删除，客户端列加宽；(3) 长按不误触行内按钮与页面滚动；(4) 长按拖动只开在客户端表。本脚本钉版更新至 v67。
 # 28. v68 client-guard 超量限速长连接修复 + guard 源码入仓——(1) 超量触发限速/断网时，guard 杀掉该客户端已有的大流量长连接（四条件保守归属防误伤：xray 出站、单连接≥200MiB、15 秒内活跃、对端在该客户端近 30 分钟目的地内），逼重连走限速出口，堵住长连接绕过限速（曾有客户端超 15G 限额后长连接全速跑到 97G）；(2) guard 源码正式提交进本仓库 guard/ 目录，guard-bundle 改从源码打包并钉到 v68（此前钉 v62 旧包，新装机器带的是无修复版）。面板代码无功能改动，仅版本号。本脚本钉版更新至 v68。
 # 29. v69 入站流量与客户端合计对齐修复——此前入站 up/down 按 xray 入站统计累加、客户端只记归属可靠的增量，未归属残差只留在入站一级永不对账，入站显示永远比名下客户端合计大且差额只增不减（RN 入站2 曾差约 1.6GB）。v69 在每次流量同步事务内把每个入站 up/down 强制对齐名下客户端合计，升级后第一个同步周期历史差额自动对齐；all_time 终身累计不动，入站 Total 限额此后按客户端合计判定。guard 不变，仍钉 v68 bundle。本脚本钉版更新至 v69。
+# 30. v69 guard 谷歌绕过限速修复 (2026-12-17)——面板模板里的谷歌直连规则排在 guard 追加的限速规则前面，超量客户端的谷歌/YouTube 流量先命中直连绕过限速 (RN 客户端12 超 5G 额度后跑 2531KB/s)。guard 新版把模板中打了 guard-tpl 标记的规则自动挪到限速规则后面；存量机器需给模板谷歌规则打 guard-tpl 标记并重启 x-ui 一次。面板不变，guard-bundle 已更新至 v69 并钉新 SHA。
 # 5. 保留官方 config_after_install() 的设账号流程：
 # 选 y 依次设用户名、密码、面板端口、访问路径；
 # 选 n 且全新安装时打印随机账号密码路径，之后可用 x-ui
@@ -148,7 +149,7 @@ XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
 GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v69/guard-bundle.tar.gz"
-GUARD_SHA256="2f4ae81f79cf557e71af2f34339bb71127ff4ac14106866e3b91b9231e294d24"
+GUARD_SHA256="8f799476ae35f1caceefe214bd998b5fa90beaa23990162611c2ba46f2c23daa"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）
