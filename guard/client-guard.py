@@ -189,19 +189,22 @@ def api_add_rule(tag, inbound_tag, email, outbound_tag):
 # throttled client hits its throttle rule before google-v6 / ip-block rules,
 # while google still precedes the geoip:cn block (gstatic resolves to
 # geoip:cn-classified IPs and must not be blocked).
-TAIL_RULES = [
-    ("guard-google-v6", {"type": "field",
-                         "domain": ["geosite:google", "domain:gstatic.com"],
-                         "outboundTag": "direct-v6"}),
-    ("guard-block-cn", {"type": "field", "domain": ["geosite:cn"],
-                        "outboundTag": "blocked"}),
-    ("guard-block-cnip", {"type": "field", "ip": ["geoip:cn"],
-                          "outboundTag": "blocked"}),
-    ("guard-block-priv", {"type": "field", "ip": ["geoip:private"],
-                          "outboundTag": "blocked"}),
-    ("guard-block-bt", {"type": "field", "protocol": ["bittorrent"],
-                        "outboundTag": "blocked"}),
-]
+def tail_rules(block_cn=True):
+    # blockCN=false in config.json lifts the mainland site/IP block
+    # (user order per host, e.g. LowEnd 2026-12-18); private/BT stay.
+    rules = [("guard-google-v6", {"type": "field",
+                                  "domain": ["geosite:google", "domain:gstatic.com"],
+                                  "outboundTag": "direct-v6"})]
+    if block_cn:
+        rules += [("guard-block-cn", {"type": "field", "domain": ["geosite:cn"],
+                                      "outboundTag": "blocked"}),
+                  ("guard-block-cnip", {"type": "field", "ip": ["geoip:cn"],
+                                        "outboundTag": "blocked"})]
+    rules += [("guard-block-priv", {"type": "field", "ip": ["geoip:private"],
+                                    "outboundTag": "blocked"}),
+              ("guard-block-bt", {"type": "field", "protocol": ["bittorrent"],
+                                  "outboundTag": "blocked"})]
+    return rules
 
 
 def api_add_tail_rule(tag, rule):
@@ -444,7 +447,7 @@ def ensure_tc(tiers):
              "flowid", "1:%d" % t["classid"]])
 
 
-def write_aux(tiers):
+def write_aux(tiers, block_cn=True):
     inbounds = []
     for kbs in sorted(tiers):
         t = tiers[kbs]
@@ -454,13 +457,15 @@ def write_aux(tiers):
            "routing": {"domainStrategy": "IPOnDemand", "rules": [
                {"type": "field", "domain": ["domain:crewlworkinew.com"], "outboundTag": "blocked"},
                {"type": "field", "domain": ["geosite:google", "domain:gstatic.com"], "outboundTag": "direct-v6"},
-               {"type": "field", "domain": ["geosite:cn"], "outboundTag": "blocked"},
-               {"type": "field", "ip": ["geoip:cn"], "outboundTag": "blocked"},
                {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"},
                {"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"}]},
            "outbounds": [{"protocol": "freedom", "tag": "direct", "settings": {"domainStrategy": "UseIP"}},
                          {"protocol": "freedom", "tag": "direct-v6", "settings": {"domainStrategy": "UseIPv6"}},
                          {"protocol": "blackhole", "tag": "blocked", "settings": {}}]}
+    if block_cn:
+        cfg["routing"]["rules"][2:2] = [
+            {"type": "field", "domain": ["geosite:cn"], "outboundTag": "blocked"},
+            {"type": "field", "ip": ["geoip:cn"], "outboundTag": "blocked"}]
     old = load_json(AUXJSON, None)
     if old != cfg:
         save_json(AUXJSON, cfg)
@@ -544,6 +549,7 @@ def cycle(st):
     def_daily = float(cfg.get("defaultDailyGB", 20))
     def_quota_kbs = int(cfg.get("defaultQuotaKBs", 1024))
     overrides = cfg.get("overrides", {})
+    block_cn = cfg.get("blockCN", True) is not False
 
     clients, traffics = read_clients()
     deltas = {}
@@ -749,7 +755,7 @@ def cycle(st):
         log("tier %d KB/s provisioned at %s (class %d)" % (kbs, ip, cls))
 
     if tiers:
-        write_aux(tiers)
+        write_aux(tiers, block_cn)
         ensure_tc(tiers)
 
     tags_by_port = inbound_tags()
@@ -836,12 +842,21 @@ def cycle(st):
     # removing the tail rules and re-appending them in order.
     have_rules = api_rules()
     order = list(have_rules)
-    tail_tags = [t for t, _ in TAIL_RULES]
+    tail = tail_rules(block_cn)
+    tail_tags = [t for t, _ in tail]
     present = [t for t in tail_tags if t in have_rules]
     cg_idx = [order.index(t) for t in order if t.startswith("cg-")]
     tail_idx = [order.index(t) for t in present]
-    ok = present == tail_tags and tail_idx == sorted(tail_idx) \
-        and all(have_rules.get(t) == r["outboundTag"] for t, r in TAIL_RULES) \
+    stale = [t for t in ("guard-block-cn", "guard-block-cnip")
+             if t in have_rules and t not in tail_tags]
+    for t in stale:
+        try:
+            api_remove_rule(t)
+            log("tail rule %s removed (blockCN off)" % t)
+        except Exception as e:
+            log("stale tail remove failed for %s (%r)" % (t, e))
+    ok = present == tail_tags and not stale and tail_idx == sorted(tail_idx) \
+        and all(have_rules.get(t) == r["outboundTag"] for t, r in tail) \
         and (not cg_idx or not tail_idx or min(tail_idx) > max(cg_idx))
     if not ok:
         failed_remove = set()
@@ -853,7 +868,7 @@ def cycle(st):
                 # so we don't create a duplicate; next cycle retries order
                 log("tail remove failed for %s (%r); will retry next cycle" % (t, e))
                 failed_remove.add(t)
-        for t, r in TAIL_RULES:
+        for t, r in tail:
             if t in failed_remove:
                 continue  # still present, don't duplicate
             try:
