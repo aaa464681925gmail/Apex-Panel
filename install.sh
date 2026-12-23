@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================================
-# Apex Panel v69 安装脚本（一键新建节点版）
+# Apex Panel v70 安装脚本（一键新建节点版）
 # 基础：官方 X-Panel install.sh 的免费版流程（xeefei/x-panel）
 # 改动说明（只改安装来源与版本锁定）：
 # 1. 面板版本固定为 v26.4.25，不再去 GitHub API 取最新版。
@@ -19,7 +19,7 @@
 # 7. 随包内置 tcpfit v0.5.9（本仓库 tcpfit.sh）：下载后按固定 SHA256
 # 校验，装到 /usr/local/x-ui/tcpfit.sh，菜单 26 离线调用，默认关闭其
 # 匿名运行计数。tcpfit 版本跟随本仓库发版更新，机器上不各自自更新。
-# 改版二进制来源不变，仍为本仓库 v69。
+# 改版二进制来源不变，仍为本仓库 v70。
 # 8. 菜单 27「Realm 中转」不再随包内置脚本（旧版内置的 EZrealm 已移除）：
 # 运行时直接从 realm-xwPF 官方仓库（zywe03/realm-xwPF）获取 xwPF.sh
 # 并运行，其自安装到 /usr/local/bin（pf 命令）。xwPF 的 realm 落盘
@@ -121,6 +121,7 @@
 # 28. v68 client-guard 超量限速长连接修复 + guard 源码入仓——(1) 超量触发限速/断网时，guard 杀掉该客户端已有的大流量长连接（四条件保守归属防误伤：xray 出站、单连接≥200MiB、15 秒内活跃、对端在该客户端近 30 分钟目的地内），逼重连走限速出口，堵住长连接绕过限速（曾有客户端超 15G 限额后长连接全速跑到 97G）；(2) guard 源码正式提交进本仓库 guard/ 目录，guard-bundle 改从源码打包并钉到 v68（此前钉 v62 旧包，新装机器带的是无修复版）。面板代码无功能改动，仅版本号。本脚本钉版更新至 v68。
 # 29. v69 入站流量与客户端合计对齐修复——此前入站 up/down 按 xray 入站统计累加、客户端只记归属可靠的增量，未归属残差只留在入站一级永不对账，入站显示永远比名下客户端合计大且差额只增不减（RN 入站2 曾差约 1.6GB）。v69 在每次流量同步事务内把每个入站 up/down 强制对齐名下客户端合计，升级后第一个同步周期历史差额自动对齐；all_time 终身累计不动，入站 Total 限额此后按客户端合计判定。guard 不变，仍钉 v68 bundle。本脚本钉版更新至 v69。
 # 30. v69 guard 谷歌绕过限速修复 (2026-12-17)——面板模板里的谷歌直连规则排在 guard 追加的限速规则前面，超量客户端的谷歌/YouTube 流量先命中直连绕过限速 (RN 客户端12 超 5G 额度后跑 2531KB/s)。guard 新版把模板中打了 guard-tpl 标记的规则自动挪到限速规则后面；存量机器需给模板谷歌规则打 guard-tpl 标记并重启 x-ui 一次。面板不变，guard-bundle 已更新至 v69 并钉新 SHA。
+# 31. v70 每日/每月自动重置全局开关修复 (2026-12-23)——此前客户端开每日/每月重置不会自动打开全局开关，任务被全局开关挡住静默不跑（BW-US 优化线路12 等流量累着不清、全舰队每月重置没跑）。v70 客户端开重置时自动打开对应全局开关；任务自愈：全局关但已有客户端开着重置时自动打开并执行，存量机器升级后不用逐个重开。补跑仍跳过 last_date 为空的新开行，升级不会意外清零；每日行下个北京时间 00:00 首清，每月行下月 1 号首清。guard 不变，仍用 v69 bundle。本脚本钉版更新至 v70。
 # 5. 保留官方 config_after_install() 的设账号流程：
 # 选 y 依次设用户名、密码、面板端口、访问路径；
 # 选 n 且全新安装时打印随机账号密码路径，之后可用 x-ui
@@ -129,7 +130,7 @@
 # 若服务器开了防火墙，记得放行所建 Hysteria2 端口的 UDP。
 # 用法（与官方命令同格式，一行）：
 # bash <(curl -Ls https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/install.sh)
-# 注意：改版二进制放在本仓库的 v69 里不会像临时文件链接那样过期。
+# 注意：改版二进制放在本仓库的 v70 里不会像临时文件链接那样过期。
 # ==========================================================
 
 red='\033[0;31m'
@@ -143,12 +144,12 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v69/x-ui"
-MOD_BIN_SHA256="68176a8dc55c479b53f0bba0b406542107e9f22a6078614d0b87c00d78117680"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v70/x-ui"
+MOD_BIN_SHA256="6709f0a31a3cd976c787fb056de9f92fb09efbdf19db8cad71938ac1b9481b62"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v69/guard-bundle.tar.gz"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v70/guard-bundle.tar.gz"
 GUARD_SHA256="c21dbc61dd5bfb0187057ec553d5d40d829e5d88349a0ca46519bffe5897373b"
 
 # ----------------------------------------------------------
@@ -392,7 +393,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v69 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v70 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
