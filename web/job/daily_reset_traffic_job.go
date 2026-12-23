@@ -46,15 +46,40 @@ func shanghaiToday() string {
 	return ShanghaiNow().Format("2006-01-02")
 }
 
-// Run 由北京时间 00:00 定时任务调用。全局开关关闭时直接返回，
-// 什么都不清；开启时只清 daily_reset=1 的客户端行。
-func (j *DailyResetTrafficJob) Run() {
+// ensureEnabled reports whether the daily job should run. apex70 self-heal:
+// if the global switch is off but some client already has daily_reset=1
+// (enabled before apex70, when toggling a client did not enable the global
+// switch), turn the global switch on and run — otherwise those clients
+// would silently never reset. With no such client, stay off.
+func (j *DailyResetTrafficJob) ensureEnabled() bool {
 	enabled, err := j.settingService.GetDailyResetTrafficEnabled()
 	if err != nil {
 		logger.Warning("daily auto-reset: get toggle failed:", err)
-		return
+		return false
 	}
-	if !enabled {
+	if enabled {
+		return true
+	}
+	traffics, err := j.inboundService.GetDailyResetClientTraffics()
+	if err != nil {
+		logger.Warning("daily auto-reset: get clients failed:", err)
+		return false
+	}
+	if len(traffics) == 0 {
+		return false
+	}
+	if err := j.settingService.SetDailyResetTrafficEnabled(true); err != nil {
+		logger.Warning("daily auto-reset: enable global switch failed:", err)
+		return false
+	}
+	logger.Infof("daily auto-reset: global switch was off but %d client(s) have daily reset enabled; turned it on (apex70)", len(traffics))
+	return true
+}
+
+// Run 由北京时间 00:00 定时任务调用。只清 daily_reset=1 的客户端行；
+// 全局开关关但已有客户端开每日重置时自愈打开（apex70，见 ensureEnabled）。
+func (j *DailyResetTrafficJob) Run() {
+	if !j.ensureEnabled() {
 		return
 	}
 	j.resetPerClientForDate(shanghaiToday(), "scheduled", false)
@@ -66,12 +91,7 @@ func (j *DailyResetTrafficJob) Run() {
 // 等下一个北京时间 00:00 再执行，避免刚开启就意外清零。
 // 开关关闭时不补跑。
 func (j *DailyResetTrafficJob) CatchUp() {
-	enabled, err := j.settingService.GetDailyResetTrafficEnabled()
-	if err != nil {
-		logger.Warning("daily auto-reset catch-up: get toggle failed:", err)
-		return
-	}
-	if !enabled {
+	if !j.ensureEnabled() {
 		return
 	}
 	// 单个客户端补跑：仅对“曾经跑过、且日期早于今天”的客户端补跑；
@@ -88,6 +108,7 @@ func (j *DailyResetTrafficJob) CatchUp() {
 // 去重（单个客户端每天最多清一次）：
 //   - 该行自身 lastDate == 当天 → 跳过；
 //   - 补跑模式且该行 lastDate 为空 → 跳过（刚开启，等下一个午夜）。
+//
 // 已到期客户端整行跳过（不清零、不恢复启用、不记日期），等续订延长
 // 到期时间后，下一次触发时再正常处理。
 //

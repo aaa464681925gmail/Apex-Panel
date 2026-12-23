@@ -2749,6 +2749,14 @@ func (s *InboundService) ToggleClientDailyReset(inboundId int, email string, ena
 	if result.RowsAffected == 0 {
 		return common.NewError("Client traffic not found:", email)
 	}
+	// apex70: enabling a client's daily reset must also enable the global
+	// task switch, otherwise the job is gated off and silently never runs.
+	if enable {
+		var settingService SettingService
+		if err := settingService.SetDailyResetTrafficEnabled(true); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2769,6 +2777,13 @@ func (s *InboundService) ToggleClientMonthlyReset(inboundId int, email string, e
 	}
 	if result.RowsAffected == 0 {
 		return common.NewError("Client traffic not found:", email)
+	}
+	// apex70: same as daily — enabling monthly reset enables the global switch.
+	if enable {
+		var settingService SettingService
+		if err := settingService.SetMonthlyResetTrafficEnabled(true); err != nil {
+			return err
+		}
 	}
 	return nil
 }

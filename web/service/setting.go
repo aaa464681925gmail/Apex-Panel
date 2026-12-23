@@ -304,6 +304,13 @@ func (s *SettingService) GetDailyResetTrafficEnabled() (bool, error) {
 	return s.getBool("dailyResetTrafficEnable")
 }
 
+// apex70: setter so enabling per-client daily reset can also enable the
+// global task switch (previously the two switches were disconnected and
+// the job silently never ran).
+func (s *SettingService) SetDailyResetTrafficEnabled(value bool) error {
+	return s.setBool("dailyResetTrafficEnable", value)
+}
+
 func (s *SettingService) GetDailyResetTrafficLastDate() (string, error) {
 	return s.getString("dailyResetTrafficLastDate")
 }
@@ -316,6 +323,11 @@ func (s *SettingService) SetDailyResetTrafficLastDate(date string) error {
 // 不控制清零范围。上次重置月份以独立键保存（"2006-01"）。
 func (s *SettingService) GetMonthlyResetTrafficEnabled() (bool, error) {
 	return s.getBool("monthlyResetTrafficEnable")
+}
+
+// apex70: see SetDailyResetTrafficEnabled.
+func (s *SettingService) SetMonthlyResetTrafficEnabled(value bool) error {
+	return s.setBool("monthlyResetTrafficEnable", value)
 }
 
 func (s *SettingService) GetMonthlyResetTrafficLastDate() (string, error) {

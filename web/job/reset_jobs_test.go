@@ -173,3 +173,37 @@ func TestMonthlyCronScheduleIsFirstOfMonth(t *testing.T) {
 		t.Fatalf("monthly next before 1st: got %v", next)
 	}
 }
+
+// apex70 regression: global switch off (default) but clients have
+// daily/monthly reset enabled -> Run() must self-heal the global switch
+// on and actually reset, instead of silently doing nothing.
+func TestResetJobsSelfHealGlobalSwitch(t *testing.T) {
+	resetJobSetupDB(t, "/tmp/v70test-selfheal.db")
+	var setting service.SettingService
+	if on, err := setting.GetDailyResetTrafficEnabled(); err != nil || on {
+		t.Fatalf("daily global before: on=%v err=%v, want false/nil", on, err)
+	}
+	if on, err := setting.GetMonthlyResetTrafficEnabled(); err != nil || on {
+		t.Fatalf("monthly global before: on=%v err=%v, want false/nil", on, err)
+	}
+	daily := &DailyResetTrafficJob{inboundService: service.InboundService{}, xrayService: service.XrayService{}}
+	monthly := &MonthlyResetTrafficJob{inboundService: service.InboundService{}, xrayService: service.XrayService{}}
+	daily.Run()
+	if r := resetJobReadRow(t, 1, "daily@example.com"); r.Up != 0 || r.Down != 0 || r.DailyResetLastDate != shanghaiToday() {
+		t.Fatalf("daily self-heal row: %d/%d date=%q", r.Up, r.Down, r.DailyResetLastDate)
+	}
+	if on, err := setting.GetDailyResetTrafficEnabled(); err != nil || !on {
+		t.Fatalf("daily global after Run: on=%v err=%v, want true/nil", on, err)
+	}
+	monthly.Run()
+	if r := resetJobReadRow(t, 1, "monthly@example.com"); r.Up != 0 || r.Down != 0 || r.MonthlyResetLastDate != shanghaiThisMonth() {
+		t.Fatalf("monthly self-heal row: %d/%d month=%q", r.Up, r.Down, r.MonthlyResetLastDate)
+	}
+	if on, err := setting.GetMonthlyResetTrafficEnabled(); err != nil || !on {
+		t.Fatalf("monthly global after Run: on=%v err=%v, want true/nil", on, err)
+	}
+	// Rows without the per-client flag stay untouched.
+	if r := resetJobReadRow(t, 2, "daily@example.com"); r.Up != 300 || r.Down != 400 {
+		t.Fatalf("unflagged row touched: %d/%d, want 300/400", r.Up, r.Down)
+	}
+}

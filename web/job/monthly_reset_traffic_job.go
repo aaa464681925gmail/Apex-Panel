@@ -34,15 +34,39 @@ func shanghaiThisMonth() string {
 	return ShanghaiNow().Format("2006-01")
 }
 
-// Run 由每月 1 号北京时间 00:00 定时任务调用。全局开关关闭时直接返回，
-// 什么都不清；开启时只清 monthly_reset=1 的客户端行。
-func (j *MonthlyResetTrafficJob) Run() {
+// ensureEnabled reports whether the monthly job should run. apex70
+// self-heal: if the global switch is off but some client already has
+// monthly_reset=1, turn the global switch on and run. With no such
+// client, stay off.
+func (j *MonthlyResetTrafficJob) ensureEnabled() bool {
 	enabled, err := j.settingService.GetMonthlyResetTrafficEnabled()
 	if err != nil {
 		logger.Warning("monthly auto-reset: get toggle failed:", err)
-		return
+		return false
 	}
-	if !enabled {
+	if enabled {
+		return true
+	}
+	traffics, err := j.inboundService.GetMonthlyResetClientTraffics()
+	if err != nil {
+		logger.Warning("monthly auto-reset: get clients failed:", err)
+		return false
+	}
+	if len(traffics) == 0 {
+		return false
+	}
+	if err := j.settingService.SetMonthlyResetTrafficEnabled(true); err != nil {
+		logger.Warning("monthly auto-reset: enable global switch failed:", err)
+		return false
+	}
+	logger.Infof("monthly auto-reset: global switch was off but %d client(s) have monthly reset enabled; turned it on (apex70)", len(traffics))
+	return true
+}
+
+// Run 由每月 1 号北京时间 00:00 定时任务调用。只清 monthly_reset=1 的
+// 客户端行；全局开关关但已有客户端开每月重置时自愈打开（apex70）。
+func (j *MonthlyResetTrafficJob) Run() {
+	if !j.ensureEnabled() {
 		return
 	}
 	j.resetPerClientForMonth(shanghaiThisMonth(), "scheduled", false)
@@ -53,12 +77,7 @@ func (j *MonthlyResetTrafficJob) Run() {
 // 那次重置），则立即补跑一次。上次月份为空（刚开启开关）时不补跑，
 // 等下一个月 1 号再执行，避免刚开启就意外清零。开关关闭时不补跑。
 func (j *MonthlyResetTrafficJob) CatchUp() {
-	enabled, err := j.settingService.GetMonthlyResetTrafficEnabled()
-	if err != nil {
-		logger.Warning("monthly auto-reset catch-up: get toggle failed:", err)
-		return
-	}
-	if !enabled {
+	if !j.ensureEnabled() {
 		return
 	}
 	j.resetPerClientForMonth(shanghaiThisMonth(), "catch-up", true)
@@ -72,6 +91,7 @@ func (j *MonthlyResetTrafficJob) CatchUp() {
 // 去重（单个客户端每月最多清一次）：
 //   - 该行自身 lastDate == 当月 → 跳过；
 //   - 补跑模式且该行 lastDate 为空 → 跳过（刚开启，等下一个月 1 号）。
+//
 // 每次实际清零后单独记一条日志。
 func (j *MonthlyResetTrafficJob) resetPerClientForMonth(month, reason string, isCatchUp bool) {
 	traffics, err := j.inboundService.GetMonthlyResetClientTraffics()
