@@ -1596,6 +1596,7 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB) (bool, int64, error) {
 					traffics[traffic_index].Up = 0
 					if !traffic.Enable {
 						traffics[traffic_index].Enable = true
+						c["enable"] = true // apex71: keep settings toggle in sync
 						clientsToAdd = append(clientsToAdd,
 							struct {
 								protocol  string
@@ -1728,6 +1729,48 @@ func (s *InboundService) quotaThrottleOffClients(tx *gorm.DB) map[string]bool {
 	return off
 }
 
+// apex71: keep the settings-JSON client "enable" flag (what the panel
+// toggle renders) in sync with client_traffics.enable when a client is
+// auto-disabled (quota exhausted / expired) or re-enabled by a reset.
+// Before this, auto-disable only flipped client_traffics.enable, so the
+// panel toggle still showed ON for a disabled client.
+func syncClientEnableInSettings(tx *gorm.DB, inboundId int, email string, enable bool) error {
+	var inbound model.Inbound
+	if err := tx.Model(model.Inbound{}).Select("id", "settings").Where("id = ?", inboundId).First(&inbound).Error; err != nil {
+		return err
+	}
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return nil // unparseable settings: leave untouched, traffic row is authoritative
+	}
+	clients, ok := settings["clients"].([]any)
+	if !ok {
+		return nil
+	}
+	changed := false
+	for _, c := range clients {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		if e, _ := cm["email"].(string); e == email {
+			if cur, _ := cm["enable"].(bool); cur != enable {
+				cm["enable"] = enable
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	settings["clients"] = clients
+	newSettings, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	return tx.Model(model.Inbound{}).Where("id = ?", inboundId).Update("settings", string(newSettings)).Error
+}
+
 func (s *InboundService) disableInvalidClients(tx *gorm.DB) (bool, int64, error) {
 	now := time.Now().Unix() * 1000
 	needRestart := false
@@ -1792,9 +1835,35 @@ func (s *InboundService) disableInvalidClients(tx *gorm.DB) (bool, int64, error)
 			return needRestart, count, res.Error
 		}
 		count += res.RowsAffected
+		if res.RowsAffected > 0 {
+			if err := syncClientEnableInSettings(tx, c.InboundID, c.Email, false); err != nil {
+				logger.Warning("apex71: sync settings enable=false failed:", c.Email, err)
+			}
+		}
 	}
 	if p != nil {
 		s.xrayApi.Close()
+	}
+	// apex71 stock reconciliation: rows auto-disabled before this fix
+	// have client_traffics.enable=false but settings enable still true,
+	// so the panel toggle shows ON. Sync those (over-quota/expired only;
+	// manually disabled clients are not touched).
+	var stale []invalidCandidate
+	if err := tx.Table("inbounds").
+		Select("inbounds.id as inbound_id, inbounds.tag, client_traffics.email, client_traffics.up, client_traffics.down, client_traffics.total, client_traffics.expiry_time").
+		Joins("JOIN client_traffics ON inbounds.id = client_traffics.inbound_id").
+		Where("((client_traffics.total > 0 AND client_traffics.up + client_traffics.down >= client_traffics.total) OR (client_traffics.expiry_time > 0 AND client_traffics.expiry_time <= ?)) AND client_traffics.enable = ?", now, false).
+		Scan(&stale).Error; err == nil {
+		for _, c := range stale {
+			expired := c.ExpiryTime > 0 && c.ExpiryTime <= now
+			overQuota := c.Total > 0 && c.Up+c.Down >= c.Total
+			if overQuota && !expired && !off[fmt.Sprintf("%d|%s", c.InboundID, c.Email)] {
+				continue
+			}
+			if err := syncClientEnableInSettings(tx, c.InboundID, c.Email, false); err != nil {
+				logger.Warning("apex71: stock sync settings enable=false failed:", c.Email, err)
+			}
+		}
 	}
 	return needRestart, count, nil
 }
@@ -2500,7 +2569,7 @@ func (s *InboundService) ResetClientTraffic(id int, clientEmail string) (bool, e
 			return false, err
 		}
 		for _, client := range clients {
-			if client.Email == clientEmail && client.Enable {
+			if client.Email == clientEmail { // apex71: settings enable may be false from auto-disable; reset must re-add
 				s.xrayApi.Init(p.GetAPIPort())
 				cipher := ""
 				if string(inbound.Protocol) == "shadowsocks" {
@@ -2545,6 +2614,9 @@ func (s *InboundService) ResetClientTraffic(id int, clientEmail string) (bool, e
 
 	db := database.GetDB()
 	tx := db.Begin()
+	if err := syncClientEnableInSettings(tx, id, clientEmail, true); err != nil {
+		logger.Warning("apex71: sync settings enable=true on reset failed:", clientEmail, err)
+	}
 	if err := tx.Save(traffic).Error; err != nil {
 		tx.Rollback()
 		return false, err
@@ -2822,6 +2894,10 @@ func resetSingleClientRow(tx *gorm.DB, traffic xray.ClientTraffic, now int64) (b
 	}
 	if err := subtractFromInbound(tx, traffic.InboundId, traffic.Up, traffic.Down); err != nil {
 		return false, err
+	}
+	// apex71: reset re-enables the traffic row; sync the settings toggle.
+	if err := syncClientEnableInSettings(tx, traffic.InboundId, traffic.Email, true); err != nil {
+		logger.Warning("apex71: sync settings enable=true on reset failed:", traffic.Email, err)
 	}
 	return true, nil
 }

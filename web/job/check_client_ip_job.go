@@ -708,10 +708,12 @@ func (j *CheckClientIpJob) processLogFile() bool {
 	return shouldCleanLog
 }
 
+// apex71: only check the binary exists via LookPath; never execute it.
+// This job runs every 10s and fail2ban-client is a Python program —
+// actually running it each cycle piled up under load and saturated a
+// single-core host (RN load 79, 2026-12-24).
 func (j *CheckClientIpJob) checkFail2BanInstalled() bool {
-	cmd := "fail2ban-client"
-	args := []string{"-h"}
-	err := exec.Command(cmd, args...).Run()
+	_, err := exec.LookPath("fail2ban-client")
 	return err == nil
 }
 
