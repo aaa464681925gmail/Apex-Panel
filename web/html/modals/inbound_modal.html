@@ -79,7 +79,19 @@
             }
             // v15: hopping toggle reflects the remark convention on edit,
             // and is off for a fresh manual inbound.
-            this.hopEnabled = !!(this.dbInbound.remark && this.dbInbound.remark.indexOf('Hysteria2-跳跃-') === 0);
+            // apex72: also reflect the actual quicParams.udpHop config.
+            // A row whose remark says single-port but whose stream still
+            // carries udpHop (residue from an older build / one-click
+            // preset) previously showed the switch OFF while copied
+            // links still carried mport — switch state must match the
+            // config that link generation reads, so turning it off and
+            // saving clears udpHop for real.
+            const _qp = this.inbound && this.inbound.stream && this.inbound.stream.finalmask
+                ? this.inbound.stream.finalmask.quicParams : null;
+            this.hopEnabled = !!((this.dbInbound.remark && this.dbInbound.remark.indexOf('Hysteria2-跳跃-') === 0)
+                || (_qp && _qp.udpHopEnabled));
+            if (_qp && _qp.udpHopPorts) this.hopRange = _qp.udpHopPorts;
+            if (_qp && _qp.udpHopInterval) this.hopInterval = _qp.udpHopInterval;
             this.realityScannerVisible = false;
             this.realityScannerQuery = '';
             this.realityScannerResults = [];
