@@ -77,6 +77,11 @@ func (j *MonthlyResetTrafficJob) Run() {
 // 那次重置），则立即补跑一次。上次月份为空（刚开启开关）时不补跑，
 // 等下一个月 1 号再执行，避免刚开启就意外清零。开关关闭时不补跑。
 func (j *MonthlyResetTrafficJob) CatchUp() {
+	// apex73: only catch up on the 1st itself; a panel restart later in
+	// the month must not clear traffic mid-month.
+	if ShanghaiNow().Day() != 1 {
+		return
+	}
 	if !j.ensureEnabled() {
 		return
 	}
