@@ -351,14 +351,40 @@ def _split_addrport(s):
     return host, int(port)
 
 
+def force_reconnect(key, live_em):
+    # No access.log: cannot attribute bulk sockets. rmu+adu drops existing
+    # (pre-throttle/mux) connections; reconnects hit the throttle rule.
+    # Guard against config.json/DB divergence: if adu cannot rebuild the
+    # user (no config entry), do NOT rmu -- that would kick the client
+    # offline until reconcile. Skip instead.
+    try:
+        iid = int(str(key).split("|", 1)[0])
+    except Exception:
+        return 0
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+    try:
+        row = con.execute("SELECT port FROM inbounds WHERE id=?", (iid,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return 0
+    itag = inbound_tags().get(row[0], "inbound-%s" % row[0])
+    if config_client_entry(itag, live_em) is None:
+        log("force-reconnect %s skipped: no config entry for %s/%s, "
+            "rmu would strand client" % (key, itag, live_em))
+        return 0
+    api_remove_user(itag, live_em)
+    time.sleep(1)
+    api_add_user(itag, live_em)
+    log("force-reconnect %s on %s (rmu+adu, no access.log)" % (key, itag))
+    return 1
+
 def kill_bulk_conns(key, live_em, reason, inbound_ports):
     """Kill this client's established bulk outbound sockets. Returns count."""
     try:
         dest_ips = _client_dest_ips(live_em)
         if not dest_ips:
-            log("kill-bulk %s (%s): no recent destinations in access.log, skipped"
-                % (key, reason))
-            return 0
+            return force_reconnect(key, live_em)
         r = subprocess.run(["ss", "-tinp", "state", "established"],
                            capture_output=True, text=True, timeout=15)
         lines = r.stdout.splitlines()
@@ -439,12 +465,15 @@ def ensure_tc(tiers):
         mbit = max(1, round(kbs * 8 / 1024))
         run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
              "classid", "1:%d" % t["classid"], "htb", "rate", "%dmbit" % mbit, "ceil", "%dmbit" % mbit])
-        run(["tc", "filter", "replace", "dev", "lo", "parent", "1:", "protocol", "ip",
-             "prio", str(t["prio"]), "u32", "match", "ip", "dst", t["ip"] + "/32",
-             "flowid", "1:%d" % t["classid"]])
-        run(["tc", "filter", "replace", "dev", "lo", "parent", "1:", "protocol", "ip",
-             "prio", str(t["prio"] + 1), "u32", "match", "ip", "src", t["ip"] + "/32",
-             "flowid", "1:%d" % t["classid"]])
+        # tc filter replace without a handle accumulates duplicates every
+        # cycle (2220 filters seen on RN, src filter lost, throttle dead).
+        # Delete by prio first, then add dst+src.
+        for prio, direction in ((t["prio"], "dst"), (t["prio"] + 1, "src")):
+            run(["tc", "filter", "del", "dev", "lo", "parent", "1:",
+                 "protocol", "ip", "prio", str(prio)])
+            run(["tc", "filter", "add", "dev", "lo", "parent", "1:",
+                 "protocol", "ip", "prio", str(prio), "u32", "match", "ip",
+                 direction, t["ip"] + "/32", "flowid", "1:%d" % t["classid"]])
 
 
 def write_aux(tiers, block_cn=True):
