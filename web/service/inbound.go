@@ -2004,7 +2004,7 @@ func (s *InboundService) UpdateClientStat(tx *gorm.DB, inboundId int, email stri
 	result := tx.Model(xray.ClientTraffic{}).
 		Where("inbound_id = ? AND email = ?", inboundId, email).
 		Updates(map[string]any{
-			"enable":      true,
+			"enable":      client.Enable,
 			"email":       client.Email,
 			"total":       client.TotalGB,
 			"expiry_time": client.ExpiryTime,
