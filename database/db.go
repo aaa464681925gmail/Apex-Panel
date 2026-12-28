@@ -140,6 +140,12 @@ func InitDB(dbPath string) error {
 		return err
 	}
 
+	// WAL: guard (client-guard) reads/writes the same DB concurrently;
+	// WAL lets readers proceed while the panel writes (and vice versa).
+	if err := db.Exec("PRAGMA journal_mode=WAL;").Error; err != nil {
+		return err
+	}
+
 	if err := initModels(); err != nil {
 		return err
 	}

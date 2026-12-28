@@ -268,6 +268,7 @@ def api_add_user(inbound_tag, email):
 
 def set_traffic_enable(inbound_id, email, enable):
     con = sqlite3.connect(DB, timeout=5)
+    con.execute("PRAGMA busy_timeout=5000")
     try:
         con.execute("UPDATE client_traffics SET enable=? WHERE inbound_id=? AND email=?",
                     (1 if enable else 0, inbound_id, email))
@@ -362,6 +363,7 @@ def force_reconnect(key, live_em):
     except Exception:
         return 0
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+    con.execute("PRAGMA busy_timeout=5000")
     try:
         row = con.execute("SELECT port FROM inbounds WHERE id=?", (iid,)).fetchone()
     finally:
@@ -506,6 +508,7 @@ def write_aux(tiers, block_cn=True):
 
 def read_clients():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+    con.execute("PRAGMA busy_timeout=5000")
     try:
         clients = {}
         for iid, settings in con.execute("SELECT id, settings FROM inbounds"):
@@ -625,6 +628,7 @@ def cycle(st):
     port_by_inbound = {}
     try:
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+        con.execute("PRAGMA busy_timeout=5000")
         for iid, port in con.execute("SELECT id, port FROM inbounds"):
             port_by_inbound[iid] = port
         con.close()
@@ -791,6 +795,7 @@ def cycle(st):
     port_by_inbound = {}
     try:
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+        con.execute("PRAGMA busy_timeout=5000")
         for iid, port in con.execute("SELECT id, port FROM inbounds"):
             port_by_inbound[iid] = port
         con.close()
