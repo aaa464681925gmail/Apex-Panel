@@ -146,13 +146,13 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v74/x-ui-binary"
-MOD_BIN_SHA256="04649772ce12a10c66fbb91be87fcfde531a1d23a80f9a7e0b3c25c552ab18fe"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v75/x-ui-binary"
+MOD_BIN_SHA256="2319896b94cc6b68b60c70cb4d08430a33cd408aded8a92820e6db44124179b4"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v74/guard-bundle.tar.gz"
-GUARD_SHA256="07a9b2b45c91ab9b79bbc74aeaceb9b5976d080cd11ffda8346147e2a6729ee3"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v75/guard-bundle.tar.gz"
+GUARD_SHA256="a7800c793276fddb569418926d3e9e05dcdeec4699fed3aed8eb4b1316a14064"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）
