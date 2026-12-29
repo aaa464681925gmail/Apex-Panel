@@ -38,6 +38,40 @@ XRAY = "/usr/local/x-ui/bin/xray-linux-amd64"
 APISRV = "127.0.0.1:62789"
 POLL = 10
 GIB = 1024 ** 3
+
+_GOOGLE_OB_CACHE = [0, "direct"]
+def google_outbound():
+    """direct-v6 only when the host actually has public IPv6.
+
+    Hosts without public IPv6 (GIA/yxvm/PPFlight/RAKsmart/breayun4837,
+    found 2026-12-29) blackholed geosite:google/gstatic for throttled
+    clients in the aux relay (and for everyone via the tail rule when
+    no template google rule precedes it): node looked dead (EOF on
+    generate_204) while non-Google sites worked. ULA (fd00::/8) and
+    link-local do not count. Cached 5 min; a host gaining/losing v6
+    flips within one cache window and the tail/aux reconcile then
+    rewrites the rule (outboundTag mismatch triggers re-append)."""
+    now = time.time()
+    if now - _GOOGLE_OB_CACHE[0] < 300:
+        return _GOOGLE_OB_CACHE[1]
+    ob = "direct"
+    try:
+        r = subprocess.run(["ip", "-6", "-o", "addr", "show", "scope", "global"],
+                           capture_output=True, text=True, timeout=5)
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if "inet6" in parts:
+                addr = ipaddress.ip_address(
+                    parts[parts.index("inet6") + 1].split("/")[0])
+                if addr.is_global:
+                    ob = "direct-v6"
+                    break
+    except Exception:
+        pass
+    _GOOGLE_OB_CACHE[0] = now
+    _GOOGLE_OB_CACHE[1] = ob
+    return ob
+
 ACCESS_LOG = "/usr/local/x-ui/access.log"
 # Bulk-connection kill (2026-12-12, relaxed 2026-12-16): routing rules /
 # RemoveUser only affect NEW connections; already-established bulk
@@ -254,7 +288,7 @@ def tail_rules(block_cn=True):
     # (user order per host, e.g. LowEnd 2026-12-18); private/BT stay.
     rules = [("guard-google-v6", {"type": "field",
                                   "domain": ["geosite:google", "domain:gstatic.com"],
-                                  "outboundTag": "direct-v6"})]
+                                  "outboundTag": google_outbound()})]
     if block_cn:
         rules += [("guard-block-cn", {"type": "field", "domain": ["geosite:cn"],
                                       "outboundTag": "blocked"}),
@@ -306,6 +340,68 @@ def api_user_present(inbound_tag, email):
         return False
 
 
+
+def _detour_from_db(inbound_tag, email):
+    """Build an adu detour from the panel DB when the generated config
+    has no entry for this user.
+
+    That happens when x-ui regenerated config.json while the client
+    was settings-disabled (panel strips disabled users from the
+    config), then the client was re-enabled: live xray may hold the
+    user (panel adu) but config.json does not, so every guard
+    force-reconnect/reconcile adu failed with "no config entry" and
+    the client was stranded (GIA WangYu + RN 12#2, 2026-12-29).
+    email here is the live (suffixed) email; DB stores the raw one.
+    Only xray-meaningful client fields are carried over; panel-only
+    fields (totalGB, quotaThrottle, ...) must not leak into xray.
+    Returns None when the DB has no such inbound/client."""
+    raw = email.rsplit("#", 1)[0] if "#" in email else email
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+        con.execute("PRAGMA busy_timeout=5000")
+        try:
+            row = con.execute(
+                "SELECT port, listen, protocol, settings, stream_settings,"
+                " sniffing FROM inbounds WHERE tag=?",
+                (inbound_tag,)).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    port, listen, protocol, settings, stream, sniffing = row
+    try:
+        obj = json.loads(settings or "{}")
+    except Exception:
+        return None
+    client = None
+    for c in obj.get("clients") or []:
+        if isinstance(c, dict) and c.get("email") == raw:
+            client = {k: c[k] for k in
+                      ("id", "password", "flow", "method", "security",
+                       "level", "alterId")
+                      if c.get(k) not in (None, "")}
+            client["email"] = email
+            break
+    if client is None:
+        return None
+    obj["clients"] = [client]
+    detour = {"port": port, "protocol": protocol, "settings": obj,
+              "tag": inbound_tag}
+    if listen:
+        detour["listen"] = listen
+    for key, val in (("streamSettings", stream), ("sniffing", sniffing)):
+        try:
+            parsed = json.loads(val or "{}")
+        except Exception:
+            parsed = {}
+        if parsed:
+            # externalProxy is panel-only; xray rejects/ignores it
+            parsed.pop("externalProxy", None)
+            detour[key] = parsed
+    return detour
+
 def api_add_user(inbound_tag, email):
     # adu only accepts a complete, buildable inbound detour: copy the whole
     # inbound from the generated config and narrow its clients to this user.
@@ -322,6 +418,8 @@ def api_add_user(inbound_tag, email):
                         break
     except Exception:
         detour = None
+    if detour is None:
+        detour = _detour_from_db(inbound_tag, email)
     if detour is None:
         raise RuntimeError("no config entry for %s/%s" % (inbound_tag, email))
     p = _tmp_json({"inbounds": [detour]})
@@ -698,7 +796,7 @@ def write_aux(tiers, block_cn=True):
     cfg = {"log": {"loglevel": "warning"}, "inbounds": inbounds,
            "routing": {"domainStrategy": "IPOnDemand", "rules": [
                {"type": "field", "domain": ["domain:crewlworkinew.com"], "outboundTag": "blocked"},
-               {"type": "field", "domain": ["geosite:google", "domain:gstatic.com"], "outboundTag": "direct-v6"},
+               {"type": "field", "domain": ["geosite:google", "domain:gstatic.com"], "outboundTag": google_outbound()},
                {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"},
                {"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"}]},
            "outbounds": [{"protocol": "freedom", "tag": "direct", "settings": {"domainStrategy": "UseIP"}},
@@ -1369,22 +1467,61 @@ def cycle(st):
             del st["killWatch"][key]
 
     # user-membership reconciliation: restore any enabled DB client that
-    # vanished from live xray (guard/xray API desync). Guard-disabled clients
+    # vanished from live xray (guard/xray API desync), and remove any
+    # double-disabled client still present live. Guard-disabled clients
     # are intentionally removed and are never restored here.
+    #
+    # Fresh DB read, not the cycle-start snapshot: the snapshot version
+    # re-added clients disabled DURING the cycle (panel toggle-off ->
+    # live RemoveUser -> guard tail saw snapshot enable=True + live
+    # missing -> adu back; skyline/zouter non-opt-8, 2026-12-29), and
+    # with no removal sweep the leak ran until xray restart. Re-adds
+    # additionally require the client to be missing in two consecutive
+    # cycles (legit restores just land ~10s later); removals require
+    # BOTH settings enable and client_traffics enable off, so a
+    # quota-throttle client the panel auto-disable-synced (settings
+    # off, traffic row on) is never swept.
+    try:
+        fresh_clients, fresh_traffics = read_clients()
+    except Exception:
+        fresh_clients, fresh_traffics = clients, traffics
+    inbound_enabled = {}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+        con.execute("PRAGMA busy_timeout=5000")
+        try:
+            inbound_enabled = {iid: bool(en) for iid, en in con.execute(
+                "SELECT id, enable FROM inbounds")}
+        finally:
+            con.close()
+    except Exception:
+        inbound_enabled = {}
     now_ms = int(time.time() * 1000)
     by_tag = {}
-    for key, c in clients.items():
+    remove_by_tag = {}
+    for key, c in fresh_clients.items():
+        if not inbound_enabled.get(c["inbound"], True):
+            continue
+        trow = fresh_traffics.get(key)
+        live = live_email(c["email"], c["inbound"])
+        if (not c["enable"] and trow is not None and trow[2] == 0) \
+                or key in st.get("guardDisabled", {}):
+            remove_by_tag.setdefault(itag_of(c), []).append(live)
+            continue
         if not c["enable"]:
             continue
-        if key in st.get("guardDisabled", {}):
-            continue
-        trow = traffics.get(key)
         if trow is not None and trow[2] == 0:
             continue
         if c["expiryTime"] and c["expiryTime"] < now_ms:
             continue
-        by_tag.setdefault(itag_of(c), []).append(live_email(c["email"], c["inbound"]))
-    for itag, emails in by_tag.items():
+        if (not c["quotaThrottle"] and c["totalGB"] > 0
+                and trow is not None
+                and (trow[0] + trow[1]) >= c["totalGB"]):
+            continue  # over total, throttle off: panel owns the disable
+        by_tag.setdefault(itag_of(c), []).append(live)
+    missing = st.setdefault("reconcileMissing", {})
+    seen_missing = set()
+    for itag in set(by_tag) | set(remove_by_tag):
         try:
             r = api("inbounduser", "-tag=" + itag)
             if r.returncode != 0:
@@ -1393,15 +1530,33 @@ def cycle(st):
             present = {u.get("email") for u in d.get("users", [])}
         except Exception:
             continue
-        for email in emails:
+        for email in remove_by_tag.get(itag, []):
+            if email not in present:
+                continue
+            try:
+                api_remove_user(itag, email)
+                log("user-membership RECONCILED: %s removed from %s "
+                    "(disabled in DB but present in live xray)"
+                    % (email, itag))
+            except Exception as e:
+                log("user-remove failed for %s/%s: %r" % (itag, email, e))
+        for email in by_tag.get(itag, []):
             if email in present:
                 continue
+            mkey = "%s|%s" % (itag, email)
+            seen_missing.add(mkey)
+            missing[mkey] = missing.get(mkey, 0) + 1
+            if missing[mkey] < 2:
+                continue  # debounce: confirm missing next cycle too
             try:
                 api_add_user(itag, email)
                 log("user-membership RECONCILED: %s re-added to %s (was missing from live xray)" % (email, itag))
+                missing.pop(mkey, None)
             except Exception as e:
                 log("user-reconcile failed for %s/%s: %r" % (itag, email, e))
-
+    for mkey in list(missing):
+        if mkey not in seen_missing:
+            del missing[mkey]
 
 if __name__ == "__main__":
     main()
