@@ -466,7 +466,7 @@ def ensure_tc(tiers):
     for kbs, t in tiers.items():
         mbit = max(1, round(kbs * 8 / 1024))
         run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
-             "classid", "1:%d" % t["classid"], "htb", "rate", "%dmbit" % mbit, "ceil", "%dmbit" % mbit])
+             "classid", "1:%d" % t["classid"], "htb", "rate", "%dmbit" % mbit, "ceil", "%dmbit" % mbit, "burst", "256kb", "cburst", "256kb"])
         # tc filter replace without a handle accumulates duplicates every
         # cycle (2220 filters seen on RN, src filter lost, throttle dead).
         # Delete by prio first, then add dst+src.

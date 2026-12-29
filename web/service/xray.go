@@ -188,8 +188,8 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		// 为每个速率创建一个 level，level 的名字就是速率的字符串形式
 		// 例如，速率 1024 KB/s 对应 level "1024"
 		policyLevels[strconv.Itoa(speed)] = map[string]interface{}{
-			"downlinkOnly":      speed,
-			"uplinkOnly":        speed,
+			"downlinkOnly":      0,
+			"uplinkOnly":        0,
 			"handshake":         4,
 			"connIdle":          300,
 			"statsUserUplink":   true,

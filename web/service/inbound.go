@@ -1213,7 +1213,7 @@ func (s *InboundService) reconcileInboundTraffic(tx *gorm.DB) error {
 		}).Error; err != nil {
 			return err
 		}
-		logger.Infof("v69-reconcile: inbound %d up %d->%d down %d->%d (aligned to client sum)", inb.Id, inb.Up, want.Up, inb.Down, want.Down)
+		logger.Debugf("v69-reconcile: inbound %d up %d->%d down %d->%d (aligned to client sum)", inb.Id, inb.Up, want.Up, inb.Down, want.Down)
 	}
 	return nil
 }
