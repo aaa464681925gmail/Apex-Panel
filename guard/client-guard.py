@@ -464,9 +464,9 @@ def ensure_tc(tiers):
     run(["tc", "class", "replace", "dev", "lo", "parent", "1:", "classid", "1:999",
          "htb", "rate", "10000mbit"])
     for kbs, t in tiers.items():
-        mbit = max(1, round(kbs * 8 / 1024))
+        kbit = max(8, round(kbs * 8))
         run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
-             "classid", "1:%d" % t["classid"], "htb", "rate", "%dmbit" % mbit, "ceil", "%dmbit" % mbit, "burst", "256kb", "cburst", "256kb"])
+             "classid", "1:%d" % t["classid"], "htb", "rate", "%dkbit" % kbit, "ceil", "%dkbit" % kbit, "burst", "256kb", "cburst", "256kb"])
         # tc filter replace without a handle accumulates duplicates every
         # cycle (2220 filters seen on RN, src filter lost, throttle dead).
         # Delete by prio first, then add dst+src.
@@ -568,10 +568,12 @@ def main():
     resolve_api()
     log("client-guard started (date %s, %d tracked clients)" % (st["date"], len(st["totals"])))
     while True:
+        _t0=time.time()
         try:
             cycle(st)
         except Exception as e:
             log("cycle error: %r" % e)
+        st["_dt"]=max(POLL, time.time()-_t0+POLL)
         save_json(STATE, st)
         time.sleep(POLL)
 
@@ -921,13 +923,15 @@ def cycle(st):
     # was throttled long ago, so enforcement does not depend on catching
     # the transition cycle.
     def over_cap_growth(key, kbs):
-        cap_bytes = max(kbs, 0) * 1024 * POLL
+        cap_bytes = max(kbs, 0) * 1024 * max(POLL, st.get("_dt", POLL))
         return deltas.get(key, 0) > cap_bytes * 13 // 10 + 2 * 1024 * 1024
 
     for key, kbs in desired.items():
         c = clients.get(key)
         if c is None:
             continue
+        if key in st["killWatch"]:
+            st["killWatch"][key]["kbs"]=kbs
         if key not in st["killWatch"] and over_cap_growth(key, kbs):
             log("kill-bulk re-arm %s: capped at %d KB/s but growing "
                 "%.0f MiB/cycle" % (key, kbs, deltas.get(key, 0) / 1048576))
