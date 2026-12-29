@@ -1249,6 +1249,8 @@ def cycle(st):
         except Exception:
             bodies = {}
         for t in tpl_tags:
+            if bodies.get(t, {}).get("outboundTag") == "api" or "api" in bodies.get(t, {}).get("inboundTag", []):
+                continue  # never move api rule: removing it kills xray api
             if t not in bodies:
                 # No body to re-append: removing it would lose the
                 # rule for good, leaving it lets capped traffic
