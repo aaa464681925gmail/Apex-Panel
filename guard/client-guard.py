@@ -580,8 +580,14 @@ def _split_addrport(s):
 
 
 def force_reconnect(key, live_em, allow_readd=True):
-    # No access.log: cannot attribute bulk sockets. rmu+adu drops existing
-    # (pre-throttle/mux) connections; reconnects hit the throttle rule.
+    # Throttle transition only (allow_readd=True): brief rmu -> 0.3s ->
+    # adu so NEW connections land on the throttle rule. NOTE: rmu does
+    # NOT drop already-established connections (proven RN 2026-12-29:
+    # 57 kill-watch rounds of rmu+adu while client 12 kept running
+    # 1.5-6 MB/s on pre-throttle sockets; only an xray restart cut
+    # them). Established bulk sockets are handled by kill_bulk_conns'
+    # socket kill below; this is just the user-membership half.
+    # allow_readd=False (disable): rmu only, NEVER adu back.
     # Guard against config.json/DB divergence: if adu cannot rebuild the
     # user (no config entry), do NOT rmu -- that would kick the client
     # offline until reconcile. Skip instead.
@@ -615,93 +621,127 @@ def force_reconnect(key, live_em, allow_readd=True):
         log("force-reconnect %s on %s (rmu only, client disabled, "
             "no access.log)" % (key, itag))
         return 1
-    time.sleep(1)
+    time.sleep(0.3)
     api_add_user(itag, live_em)
     log("force-reconnect %s on %s (rmu+adu, no access.log)" % (key, itag))
     return 1
 
+def _bulk_candidates(inbound_ports, dest_ips=None, min_bytes=None):
+    """Established outbound xray bulk sockets, largest first.
+    dest_ips given: only peers in that set (precise, access-log
+    attributed; ::ffff: mapped forms normalized on both sides).
+    dest_ips None: heuristic mode for hosts with access.log off
+    (RN, by user order -- do not re-enable it to fix this): every
+    large active outbound bulk socket is a candidate. Callers gate
+    this on proven over-cap growth (kill-watch) or a high moved-bytes
+    floor (throttle transition), so collateral is at most a brief
+    reconnect for another bulk transfer."""
+    if min_bytes is None:
+        min_bytes = KILL_MIN_BYTES
+    r = subprocess.run(["ss", "-tinp", "state", "established"],
+                       capture_output=True, text=True, timeout=15)
+    lines = r.stdout.splitlines()
+    cands = []
+    for i, line in enumerate(lines):
+        if "xray" not in line or "users:((" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            lhost, lport = _split_addrport(parts[2])
+            phost, pport = _split_addrport(parts[3])
+        except Exception:
+            continue
+        if lport in inbound_ports:
+            continue
+        try:
+            lip = ipaddress.ip_address(_norm_ip(lhost))
+            pip = ipaddress.ip_address(_norm_ip(phost))
+        except ValueError:
+            continue
+        if lip.is_loopback or pip.is_loopback or pip.is_private \
+                or pip.is_link_local:
+            continue
+        if dest_ips is not None and _norm_ip(phost) not in dest_ips:
+            continue
+        info = lines[i + 1] if i + 1 < len(lines) else ""
+        mb = re.search(r"bytes_received:(\d+)", info)
+        ms = re.search(r"bytes_sent:(\d+)", info)
+        moved = (int(mb.group(1)) if mb else 0) + \
+                (int(ms.group(1)) if ms else 0)
+        if moved < min_bytes:
+            continue
+        mr = re.search(r"lastrcv:(\d+)", info)
+        mt = re.search(r"lastsnd:(\d+)", info)
+        idle = min(int(mr.group(1)) if mr else 10 ** 9,
+                   int(mt.group(1)) if mt else 10 ** 9)
+        if idle > KILL_ACTIVE_MS:
+            continue
+        cands.append((moved, lhost, lport, phost, pport))
+    cands.sort(reverse=True)
+    return cands
+
+
+def _kill_candidates(key, reason, cands, tag=""):
+    killed = 0
+    for moved, lhost, lport, phost, pport in cands[:KILL_MAX]:
+        kr = subprocess.run(
+            ["ss", "-K", "src", _ss_addr(lhost), "sport", "=", str(lport),
+             "dst", _ss_addr(phost), "dport", "=", str(pport)],
+            capture_output=True, text=True, timeout=10)
+        if kr.returncode == 0:
+            killed += 1
+            log("kill-bulk %s (%s%s): killed %s:%d -> %s:%d (%.0f MiB moved)"
+                % (key, reason, tag, lhost, lport, phost, pport,
+                   moved / 1048576))
+        else:
+            log("kill-bulk %s (%s%s): ss -K failed for %s:%d -> %s:%d (%s)"
+                % (key, reason, tag, lhost, lport, phost, pport,
+                   (kr.stderr or kr.stdout).strip()[:120]))
+    return killed
+
+
 def kill_bulk_conns(key, live_em, reason, inbound_ports, allow_readd=True):
     """Kill this client's established bulk outbound sockets. Returns count.
 
-    allow_readd=False when the client is daily-disabled (the DISABLE
-    transition itself, or a kill-watch round for a guardDisabled key):
-    the no-access-log fallback must not adu the user back. reason
-    "disable" forces it off regardless of what the caller passed."""
+    allow_readd=False when the client is daily-disabled: never adu it
+    back. reason "disable" forces it off regardless of caller.
+    Precise path needs access.log dest IPs. Without them (log off):
+    throttle/watch does rmu->0.3s->adu (new conns throttled) PLUS a
+    heuristic socket kill of large active bulk sockets -- rmu alone
+    does not cut established connections (RN 2026-12-29). Watch rounds
+    only run on proven over-cap growth, so the heuristic floor is
+    KILL_MIN_BYTES there; at the throttle transition itself the floor
+    is 16 MiB to limit collateral before growth is proven."""
     if reason == "disable":
         allow_readd = False
     try:
         dest_ips = _client_dest_ips(live_em)
-        if not dest_ips:
-            return force_reconnect(key, live_em, allow_readd=allow_readd)
-        r = subprocess.run(["ss", "-tinp", "state", "established"],
-                           capture_output=True, text=True, timeout=15)
-        lines = r.stdout.splitlines()
-        cands = []
-        for i, line in enumerate(lines):
-            if "xray" not in line or "users:((" not in line:
-                continue
-            parts = line.split()
-            if len(parts) < 5:
-                continue
-            try:
-                lhost, lport = _split_addrport(parts[2])
-                phost, pport = _split_addrport(parts[3])
-            except Exception:
-                continue
-            if lport in inbound_ports:
-                continue  # inbound side, not an outbound bulk transfer
-            try:
-                # normalize ::ffff:a.b.c.d before the loopback/private
-                # checks and the dest match: the mapped form of a
-                # loopback/private IPv4 is not flagged as such itself
-                lip = ipaddress.ip_address(_norm_ip(lhost))
-                pip = ipaddress.ip_address(_norm_ip(phost))
-            except ValueError:
-                continue
-            if lip.is_loopback or pip.is_loopback or pip.is_private \
-                    or pip.is_link_local:
-                continue  # relay / internal traffic, already shaped
-            if _norm_ip(phost) not in dest_ips:
-                continue  # not a destination of this client: hands off
-            info = lines[i + 1] if i + 1 < len(lines) else ""
-            mb = re.search(r"bytes_received:(\d+)", info)
-            ms = re.search(r"bytes_sent:(\d+)", info)
-            moved = (int(mb.group(1)) if mb else 0) + \
-                    (int(ms.group(1)) if ms else 0)
-            if moved < KILL_MIN_BYTES:
-                continue
-            mr = re.search(r"lastrcv:(\d+)", info)
-            mt = re.search(r"lastsnd:(\d+)", info)
-            idle = min(int(mr.group(1)) if mr else 10 ** 9,
-                       int(mt.group(1)) if mt else 10 ** 9)
-            if idle > KILL_ACTIVE_MS:
-                continue  # big but idle: not what is blowing the quota
-            cands.append((moved, lhost, lport, phost, pport))
-        # largest first: drain the pre-throttle pool fastest, and if the
-        # cap on kills per round ever binds, the small fry wait a cycle
-        cands.sort(reverse=True)
-        killed = 0
-        for moved, lhost, lport, phost, pport in cands[:KILL_MAX]:
-            kr = subprocess.run(
-                ["ss", "-K", "src", _ss_addr(lhost), "sport", "=", str(lport),
-                 "dst", _ss_addr(phost), "dport", "=", str(pport)],
-                capture_output=True, text=True, timeout=10)
-            if kr.returncode == 0:
-                killed += 1
-                log("kill-bulk %s (%s): killed %s:%d -> %s:%d (%.0f MiB moved)"
-                    % (key, reason, lhost, lport, phost, pport,
-                       moved / 1048576))
-            else:
-                log("kill-bulk %s (%s): ss -K failed for %s:%d -> %s:%d (%s)"
-                    % (key, reason, lhost, lport, phost, pport,
-                       (kr.stderr or kr.stdout).strip()[:120]))
-        if not killed:
+        if dest_ips:
+            killed = _kill_candidates(
+                key, reason, _bulk_candidates(inbound_ports, dest_ips))
+            if killed:
+                return killed
             log("kill-bulk %s (%s): no bulk sockets matched" % (key, reason))
-        return killed
+            if reason != "watch":
+                return 0
+            # watch + proven growth + precise found nothing: fall
+            # through to heuristic below
+        else:
+            force_reconnect(key, live_em, allow_readd=allow_readd)
+        floor = KILL_MIN_BYTES if reason in ("watch", "disable") \
+            else 16 * 1024 * 1024
+        cands = _bulk_candidates(inbound_ports, None, floor)
+        if not cands:
+            log("kill-bulk %s (%s, no-access-log heuristic): "
+                "no bulk sockets" % (key, reason))
+            return 0
+        return _kill_candidates(key, reason, cands,
+                                tag=", no-access-log heuristic")
     except Exception as e:
         log("kill-bulk %s (%s) error: %r" % (key, reason, e))
         return 0
-
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -756,16 +796,60 @@ def _tc_remove_tier(t):
         pass
 
 
+def _tc_rate_kbit(tok):
+    m = re.match(r"([0-9.]+)([KMG]?)bit$", tok or "")
+    if not m:
+        return None
+    mult = {"": 0.001, "K": 1, "M": 1000, "G": 1000000}[m.group(2)]
+    return round(float(m.group(1)) * mult)
+
+
+def _tc_existing_classes():
+    """{classid: rate_kbit} from `tc class show`. {} if unreadable."""
+    try:
+        r = run(["tc", "class", "show", "dev", "lo", "parent", "1:"])
+    except Exception:
+        return {}
+    if r.returncode != 0:
+        return {}
+    out = {}
+    for line in r.stdout.splitlines():
+        m = re.search(r"\bclass htb 1:(\d+)\b.*\brate (\S+)", line)
+        if m:
+            out[int(m.group(1))] = _tc_rate_kbit(m.group(2))
+    return out
+
+
+def _tc_qdisc_ok():
+    try:
+        r = run(["tc", "qdisc", "show", "dev", "lo"])
+    except Exception:
+        return False
+    # "qdisc htb 1: root ... default 0x3e7" (999) or "default 999"
+    return r.returncode == 0 and "htb 1:" in r.stdout and \
+        ("default 0x3e7" in r.stdout or "default 999" in r.stdout)
+
+
 def ensure_tc(tiers):
     """tiers: {tierKBs: {"ip":..., "classid": int, "prio": int}}"""
-    run(["tc", "qdisc", "replace", "dev", "lo", "root", "handle", "1:", "htb", "default", "999"])
-    run(["tc", "class", "replace", "dev", "lo", "parent", "1:", "classid", "1:999",
-         "htb", "rate", "10000mbit"])
+    # Steady state touches NOTHING: read qdisc/classes/filters first
+    # and only replace what actually differs (tier added/removed or
+    # rate changed). The old code ran qdisc+class replace every 10s
+    # cycle and filter del+add every cycle, leaving recurring
+    # unshaped windows. class/filter replace is in-place (no window);
+    # filter del+add now happens only on a real change.
+    if not _tc_qdisc_ok():
+        run(["tc", "qdisc", "replace", "dev", "lo", "root", "handle", "1:", "htb", "default", "999"])
+    classes = _tc_existing_classes()
+    if classes.get(999) != 10000000:
+        run(["tc", "class", "replace", "dev", "lo", "parent", "1:", "classid", "1:999",
+             "htb", "rate", "10000mbit"])
     existing = _tc_existing_filters()
     for kbs, t in tiers.items():
         kbit = max(8, round(kbs * 8))
-        run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
-             "classid", "1:%d" % t["classid"], "htb", "rate", "%dkbit" % kbit, "ceil", "%dkbit" % kbit, "burst", "256kb", "cburst", "256kb"])
+        if classes.get(t["classid"]) != kbit:
+            run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
+                 "classid", "1:%d" % t["classid"], "htb", "rate", "%dkbit" % kbit, "ceil", "%dkbit" % kbit, "burst", "256kb", "cburst", "256kb"])
         # tc filter replace without a handle accumulates duplicates every
         # cycle (2220 filters seen on RN, src filter lost, throttle dead),
         # so filters are delete-by-prio + add -- but only when the live
