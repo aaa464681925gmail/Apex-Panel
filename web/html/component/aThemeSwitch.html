@@ -111,7 +111,7 @@
     </a-space>
     <a-space direction="horizontal" size="small">
       <span>主题预设</span>
-      <select :value="themeSwitcher.preset" @change="themeSwitcher.setPreset($event.target.value)">
+      <select style="background:transparent;color:inherit" :value="themeSwitcher.preset" @change="themeSwitcher.setPreset($event.target.value)">
         <option value="default">默认墨绿</option>
         <option value="obsidian">曜石黑</option>
         <option value="eye-light">浅色护眼</option>
