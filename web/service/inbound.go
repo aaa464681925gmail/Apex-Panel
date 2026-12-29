@@ -1432,7 +1432,10 @@ func (s *InboundService) addClientTraffic(tx *gorm.DB, traffics []*xray.ClientTr
 		}
 		row.Up += upDelta
 		row.Down += downDelta
-		row.AllTime += upDelta + downDelta
+		// all_time 是终身实际流量，与入站 all_time 同口径（未乘倍率）；
+		// 倍率只影响计费的 up/down。旧写法把乘过倍率的增量记进
+		// all_time，倍率 2 的客户端终身量会虚增一倍、与入站对不上。
+		row.AllTime += traffic.Up + traffic.Down
 		row.LastOnline = time.Now().UnixMilli()
 		// 在线列表用原邮箱（剥后缀），前端与 tgbot 按原邮箱匹配在线状态。
 		onlineClients = append(onlineClients, origEmail)
@@ -1495,12 +1498,22 @@ func (s *InboundService) adjustTraffics(tx *gorm.DB, dbClientTraffics []*xray.Cl
 			if ok {
 				var newClients []any
 				for client_index := range clients {
-					c := clients[client_index].(map[string]any)
+					// 安全断言：settings 是用户可编辑的 JSON，clients 里混入
+					// 非对象条目或 expiryTime 写成字符串时，裸断言会 panic
+					// 打崩 10 秒流量任务。畸形条目原样保留、不处理。
+					c, ok := clients[client_index].(map[string]any)
+					if !ok {
+						newClients = append(newClients, clients[client_index])
+						continue
+					}
 					for traffic_index := range dbClientTraffics {
 						// v56-perinbound: 必须同时匹配入站 id，只按 email 会误改
 						// 该客户端在其他入站的行。
 						if dbClientTraffics[traffic_index].ExpiryTime < 0 && c["email"] == dbClientTraffics[traffic_index].Email && dbClientTraffics[traffic_index].InboundId == inbounds[inbound_index].Id {
-							oldExpiryTime := c["expiryTime"].(float64)
+							oldExpiryTime, ok := c["expiryTime"].(float64)
+							if !ok {
+								break
+							}
 							newExpiryTime := (time.Now().Unix() * 1000) - int64(oldExpiryTime)
 							c["expiryTime"] = newExpiryTime
 							c["updated_at"] = time.Now().Unix() * 1000
@@ -1575,13 +1588,23 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB) (bool, int64, error) {
 	for inbound_index := range inbounds {
 		settings := map[string]any{}
 		json.Unmarshal([]byte(inbounds[inbound_index].Settings), &settings)
-		clients := settings["clients"].([]any)
+		// 安全断言：settings 畸形（无 clients / clients 非数组 / 条目非
+		// 对象 / email 非字符串）时跳过该入站，裸断言会 panic 打崩
+		// 10 秒流量任务、所有客户端续期与计数一起停。
+		clients, ok := settings["clients"].([]any)
+		if !ok {
+			continue
+		}
 		for client_index := range clients {
-			c := clients[client_index].(map[string]any)
+			c, ok := clients[client_index].(map[string]any)
+			if !ok {
+				continue
+			}
+			clientEmail, _ := c["email"].(string)
 			for traffic_index, traffic := range traffics {
 				// v56-perinbound: 必须同时匹配入站 id，只按 email 会误清
 				// 该客户端在其他入站的行。
-				if traffic.Email == c["email"].(string) && traffic.InboundId == inbounds[inbound_index].Id {
+				if clientEmail != "" && traffic.Email == clientEmail && traffic.InboundId == inbounds[inbound_index].Id {
 					newExpiryTime := traffic.ExpiryTime
 					for newExpiryTime < now {
 						newExpiryTime += (int64(traffic.Reset) * 86400000)

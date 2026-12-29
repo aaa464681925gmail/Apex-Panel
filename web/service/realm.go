@@ -435,6 +435,40 @@ func validateRealmRule(rule *model.RealmRule, excludeID int) error {
 // realm 配置生成
 // =================================================================
 
+// realm 配置未知字段保留：面板不认识的字段（顶层 / log / network /
+// 端点各层，如新版 realm 的 dns、端点上的自定义键）读入时存进 Extra，
+// 写回时原样带出，避免一次面板写配置把 standalone 手写配置里的字段
+// 静默删掉。已知字段仍由结构体字段管理，Extra 里不存已知键。
+func realmExtraFields(data []byte, known ...string) map[string]json.RawMessage {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	for _, k := range known {
+		delete(raw, k)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return raw
+}
+
+func realmMarshalWithExtra(base []byte, extra map[string]json.RawMessage) ([]byte, error) {
+	if len(extra) == 0 {
+		return base, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(base, &raw); err != nil {
+		return nil, err
+	}
+	for k, v := range extra {
+		if _, exists := raw[k]; !exists {
+			raw[k] = v
+		}
+	}
+	return json.Marshal(raw)
+}
+
 // realmEndpoint realm 配置里的一条转发端点
 type realmEndpoint struct {
 	Listen          string         `json:"listen"`
@@ -444,20 +478,108 @@ type realmEndpoint struct {
 	RemoteTransport string         `json:"remote_transport,omitempty"`
 	// NodeLink 转发目标本身的节点链接（vless:// 等），仅供面板“一键导出转发节点”用；
 	// realm 二进制会忽略这个未知字段，不影响转发。
-	NodeLink string `json:"node_link,omitempty"`
+	NodeLink string                     `json:"node_link,omitempty"`
+	Extra    map[string]json.RawMessage `json:"-"`
+}
+
+func (ep realmEndpoint) MarshalJSON() ([]byte, error) {
+	type Alias realmEndpoint
+	base, err := json.Marshal((*Alias)(&ep))
+	if err != nil {
+		return nil, err
+	}
+	return realmMarshalWithExtra(base, ep.Extra)
+}
+
+func (ep *realmEndpoint) UnmarshalJSON(data []byte) error {
+	type Alias realmEndpoint
+	var alias Alias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*ep = realmEndpoint(alias)
+	ep.Extra = realmExtraFields(data, "listen", "remote", "network", "listen_transport", "remote_transport", "node_link")
+	return nil
+}
+
+type realmLogConfig struct {
+	Level  string                     `json:"level"`
+	Output string                     `json:"output"`
+	Extra  map[string]json.RawMessage `json:"-"`
+}
+
+func (c realmLogConfig) MarshalJSON() ([]byte, error) {
+	type Alias realmLogConfig
+	base, err := json.Marshal((*Alias)(&c))
+	if err != nil {
+		return nil, err
+	}
+	return realmMarshalWithExtra(base, c.Extra)
+}
+
+func (c *realmLogConfig) UnmarshalJSON(data []byte) error {
+	type Alias realmLogConfig
+	var alias Alias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*c = realmLogConfig(alias)
+	c.Extra = realmExtraFields(data, "level", "output")
+	return nil
+}
+
+type realmNetworkConfig struct {
+	NoTCP  bool                       `json:"no_tcp"`
+	UseUDP bool                       `json:"use_udp"`
+	Extra  map[string]json.RawMessage `json:"-"`
+}
+
+func (c realmNetworkConfig) MarshalJSON() ([]byte, error) {
+	type Alias realmNetworkConfig
+	base, err := json.Marshal((*Alias)(&c))
+	if err != nil {
+		return nil, err
+	}
+	return realmMarshalWithExtra(base, c.Extra)
+}
+
+func (c *realmNetworkConfig) UnmarshalJSON(data []byte) error {
+	type Alias realmNetworkConfig
+	var alias Alias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*c = realmNetworkConfig(alias)
+	c.Extra = realmExtraFields(data, "no_tcp", "use_udp")
+	return nil
 }
 
 // realmConfigFile realm 配置文件完整结构
 type realmConfigFile struct {
-	Log struct {
-		Level  string `json:"level"`
-		Output string `json:"output"`
-	} `json:"log"`
-	Network struct {
-		NoTCP  bool `json:"no_tcp"`
-		UseUDP bool `json:"use_udp"`
-	} `json:"network"`
-	Endpoints []realmEndpoint `json:"endpoints"`
+	Log       realmLogConfig             `json:"log"`
+	Network   realmNetworkConfig         `json:"network"`
+	Endpoints []realmEndpoint            `json:"endpoints"`
+	Extra     map[string]json.RawMessage `json:"-"`
+}
+
+func (cfg realmConfigFile) MarshalJSON() ([]byte, error) {
+	type Alias realmConfigFile
+	base, err := json.Marshal((*Alias)(&cfg))
+	if err != nil {
+		return nil, err
+	}
+	return realmMarshalWithExtra(base, cfg.Extra)
+}
+
+func (cfg *realmConfigFile) UnmarshalJSON(data []byte) error {
+	type Alias realmConfigFile
+	var alias Alias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*cfg = realmConfigFile(alias)
+	cfg.Extra = realmExtraFields(data, "log", "network", "endpoints")
+	return nil
 }
 
 // buildRealmConfig 按已启用规则生成 realm 配置 JSON
@@ -570,6 +692,16 @@ func mergeExistingEndpoints(cfg *realmConfigFile, rules []*model.RealmRule, exis
 	}
 	for _, ep := range existing {
 		if matched[realmEndpointKey(ep)] {
+			// 托管端点由库规则重新生成，但现配置里该端点的未知字段
+			// 要带到新端点上，否则每次写配置都会把它们删掉。
+			if len(ep.Extra) > 0 {
+				for i := range cfg.Endpoints {
+					if realmEndpointKey(cfg.Endpoints[i]) == realmEndpointKey(ep) && len(cfg.Endpoints[i].Extra) == 0 {
+						cfg.Endpoints[i].Extra = ep.Extra
+						break
+					}
+				}
+			}
 			continue
 		}
 		if listenUsed[normalizeRealmListen(ep.Listen)] {
@@ -594,6 +726,10 @@ func (s *RealmService) buildMergedRealmConfig(rules []*model.RealmRule, excludeL
 		return "", common.NewError("生成 realm 配置失败")
 	}
 	if existing, err := loadActiveRealmConfig(); err == nil && existing != nil {
+		// 顶层 / log / network 的未知字段原样保留（已知字段以面板生成为准）。
+		cfg.Extra = existing.Extra
+		cfg.Log.Extra = existing.Log.Extra
+		cfg.Network.Extra = existing.Network.Extra
 		eps := existing.Endpoints
 		if excludeListen != "" {
 			eps = dropRealmEndpointByListen(eps, excludeListen)
@@ -678,10 +814,28 @@ func (s *RealmService) GetConfigText() (string, error) {
 // realm 二进制与 systemd 服务管理
 // =================================================================
 
-// IsInstalled 检查 realm 二进制是否存在
+// realmInstalledBinPath 返回实际存在的 realm 二进制路径：优先当前
+// systemd 单元 ExecStart 指向的那个（activeRealmBinPath），其次
+// standalone 安装的 /usr/local/bin/realm，最后面板 bin 目录下的。
+// 只查面板 bin 会把 standalone 机器误报“未安装”（版本也拿不到、
+// 规则重载不重启服务）。都不存在返回 ""。
+func realmInstalledBinPath() string {
+	seen := map[string]bool{}
+	for _, p := range []string{activeRealmBinPath(), "/usr/local/bin/realm", realmBinPathAbs(), realmBinPath()} {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// IsInstalled 检查 realm 二进制是否存在（含 standalone 安装）
 func (s *RealmService) IsInstalled() bool {
-	st, err := os.Stat(realmBinPath())
-	return err == nil && !st.IsDir()
+	return realmInstalledBinPath() != ""
 }
 
 // IsRunning 检查 realm 服务是否在运行
@@ -693,20 +847,15 @@ func (s *RealmService) IsRunning() bool {
 	return err == nil
 }
 
-// GetVersion 返回 realm 版本（realm -v），拿不到返回空
+// GetVersion 返回 realm 版本（realm -v），拿不到返回空。
+// 对实际在用的二进制跑（standalone 机器上是 /usr/local/bin/realm），
+// 不是只对面板 bin 下那个可能不存在的摆设跑。
 func (s *RealmService) GetVersion() string {
-	if !s.IsInstalled() {
+	binPath := realmInstalledBinPath()
+	if binPath == "" {
 		return ""
 	}
-	out, err := realmRunCmd(10*time.Second, realmBinPath(), "-v")
-	if err != nil {
-		return ""
-	}
-	// 中文注释：输出形如 "realm 2.9.6"，取第一行
-	if line, _, ok := strings.Cut(strings.TrimSpace(out), "\n"); ok {
-		return strings.TrimSpace(line)
-	}
-	return strings.TrimSpace(out)
+	return realmVersionOf(binPath)
 }
 
 // StartRealm 启动 realm 服务
@@ -818,8 +967,10 @@ func (s *RealmService) InstallRealm() (map[string]any, error) {
 	if loadState, err := realmRunCmd(15*time.Second, "systemctl", "show", "realm", "--property=LoadState"); err != nil || !strings.Contains(loadState, "loaded") {
 		return nil, common.NewError("realm 服务单元加载失败，请检查 /etc/systemd/system/realm.service")
 	}
-	// 中文注释：冒烟检查 2：二进制须能正常运行（glibc 太老的系统会在这里暴露）
-	if ver := s.GetVersion(); ver == "" {
+	// 中文注释：冒烟检查 2：刚写入的面板二进制须能正常运行（glibc 太老的
+	// 系统会在这里暴露）。不能用 GetVersion：它优先查 standalone 二进制，
+	// 会把面板二进制跑不起来掩盖掉，而新单元指向的正是面板二进制。
+	if ver := realmVersionOf(realmBinPath()); ver == "" {
 		return nil, common.NewError("realm 二进制无法运行（可能是系统 glibc 版本太老），请检查 /usr/local/x-ui/bin/realm")
 	}
 	// 中文注释：按当前规则生成配置；有已启用规则就直接启动
@@ -827,7 +978,13 @@ func (s *RealmService) InstallRealm() (map[string]any, error) {
 		return nil, err
 	}
 	started := false
-	if st, _ := s.GetStatus(); st["enabledCount"].(int64) > 0 {
+	enabledCount := int64(0)
+	if st, err := s.GetStatus(); err == nil && st != nil {
+		// 安全断言：GetStatus 失败时 st 为 nil、或字段类型变化时，
+		// 裸 .(int64) 会 panic 把整个安装请求打崩。
+		enabledCount, _ = st["enabledCount"].(int64)
+	}
+	if enabledCount > 0 {
 		if err := s.StartRealm(); err != nil {
 			return nil, err
 		}
@@ -843,6 +1000,15 @@ func (s *RealmService) InstallRealm() (map[string]any, error) {
 func (s *RealmService) UninstallRealm() error {
 	if !s.IsInstalled() {
 		return common.NewError("realm 未安装")
+	}
+	// IsInstalled 含 standalone 安装，但卸载只删面板自己装的那套
+	// （单元+面板 bin 二进制/配置）；standalone 机器上执行会删掉
+	// 它的单元却留下 /usr/local/bin/realm 与其配置，转发直接断。
+	// 面板二进制不存在时拒绝，standalone 的去留由管理员手动处理。
+	if _, err := os.Stat(realmBinPath()); err != nil {
+		if _, err := os.Stat(realmBinPathAbs()); err != nil {
+			return common.NewError("当前 realm 是 standalone 安装（非面板安装），面板卸载不处理，请手动卸载")
+		}
 	}
 	_, _ = realmRunCmd(30*time.Second, "systemctl", "stop", "realm")
 	_, _ = realmRunCmd(30*time.Second, "systemctl", "disable", "realm")
@@ -892,24 +1058,60 @@ func (s *RealmService) UpdateRealm() (map[string]any, error) {
 		return nil, common.NewError("解压 realm 失败：" + err.Error())
 	}
 	defer os.Remove(binTmp)
-	wasRunning := s.IsRunning()
-	if wasRunning {
-		_, _ = realmRunCmd(30*time.Second, "systemctl", "stop", "realm")
+	// 冒烟先行：新二进制在临时位置就跑不起来（glibc 太老等）时，
+	// 根本不要停服务、不要动现二进制。
+	if ver := realmVersionOf(binTmp); ver == "" {
+		return nil, common.NewError("新 realm 二进制无法运行，未替换现有版本")
 	}
 	data, err := os.ReadFile(binTmp)
 	if err != nil {
 		return nil, common.NewError("读取 realm 二进制失败：" + err.Error())
 	}
-	if err := os.WriteFile(binPath, data, 0755); err != nil {
-		return nil, common.NewError("替换 realm 二进制失败：" + err.Error())
+	// 备份现二进制（内容+权限），替换后冒烟/启动失败时回滚；
+	// 现二进制不存在时 backup 为 nil，回滚即删掉新文件。
+	var backup []byte
+	backupMode := os.FileMode(0755)
+	if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
+		backupMode = st.Mode().Perm()
+		if b, err := os.ReadFile(binPath); err == nil {
+			backup = b
+		}
 	}
-	// 冒烟：新二进制须能正常运行
+	wasRunning := s.IsRunning()
+	// rollback 恢复旧二进制并在更新前服务在跑时把它重新拉起；
+	// 返回回滚过程中的错误说明（空串表示回滚干净）。
+	rollback := func() string {
+		var problems []string
+		if backup != nil {
+			if err := os.WriteFile(binPath, backup, backupMode); err != nil {
+				problems = append(problems, "恢复旧二进制失败："+err.Error())
+			}
+		} else {
+			_ = os.Remove(binPath)
+		}
+		if wasRunning {
+			if _, err := realmRunCmd(30*time.Second, "systemctl", "start", "realm"); err != nil {
+				problems = append(problems, "回滚后启动 realm 失败："+err.Error())
+			}
+		}
+		if len(problems) == 0 {
+			return ""
+		}
+		return "（" + strings.Join(problems, "；") + "）"
+	}
+	if wasRunning {
+		_, _ = realmRunCmd(30*time.Second, "systemctl", "stop", "realm")
+	}
+	if err := os.WriteFile(binPath, data, 0755); err != nil {
+		return nil, common.NewError("替换 realm 二进制失败，已回滚旧版本：" + err.Error() + rollback())
+	}
+	// 冒烟：落盘后的新二进制须能正常运行，失败回滚并恢复运行状态。
 	if ver := realmVersionOf(binPath); ver == "" {
-		return nil, common.NewError("新 realm 二进制无法运行")
+		return nil, common.NewError("新 realm 二进制无法运行，已回滚旧版本" + rollback())
 	}
 	if wasRunning {
 		if err := s.StartRealm(); err != nil {
-			return nil, common.NewError("更新成功但启动 realm 失败：" + err.Error())
+			return nil, common.NewError("新版本启动 realm 失败，已回滚旧版本：" + err.Error() + rollback())
 		}
 	}
 	return map[string]any{
@@ -1319,7 +1521,17 @@ func deriveNodeLink(remoteHost string, remotePort int) (string, error) {
 		if len(shortIds) > 0 {
 			sid, _ = shortIds[0].(string)
 		}
-		fp, _ := rs["fingerprint"].(string)
+		// fingerprint 在 realitySettings.settings.fingerprint（客户端侧
+		// 设置），不在 realitySettings 顶层；顶层读永远为空、只能退回
+		// chrome，用户配的 firefox/safari 等指纹会被改掉。老数据顶层
+		// 有值时作回退。
+		fp := ""
+		if rset, _ := rs["settings"].(map[string]any); rset != nil {
+			fp, _ = rset["fingerprint"].(string)
+		}
+		if fp == "" {
+			fp, _ = rs["fingerprint"].(string)
+		}
 		if fp == "" {
 			fp = "chrome"
 		}
@@ -1333,14 +1545,21 @@ func deriveNodeLink(remoteHost string, remotePort int) (string, error) {
 	} else if security == "tls" {
 		ts, _ := stream["tlsSettings"].(map[string]any)
 		sni := ""
+		fp := ""
 		if ts != nil {
 			sni, _ = ts["serverName"].(string)
+			if tset, _ := ts["settings"].(map[string]any); tset != nil {
+				fp, _ = tset["fingerprint"].(string)
+			}
+		}
+		if fp == "" {
+			fp = "chrome"
 		}
 		q.Set("security", "tls")
 		if sni != "" {
 			q.Set("sni", sni)
 		}
-		q.Set("fp", "chrome")
+		q.Set("fp", fp)
 	}
 	if flow != "" {
 		q.Set("flow", flow)

@@ -85,8 +85,8 @@
     </a-form-item>
 
 <!-- 中文注释: 增加【独立限速】 speedLimit 输入框 -->
-<!-- 中文注释: 与超量限速双向互斥：quotaThrottle 开时本输入框置 disabled（仅显示层禁用，
-     v-model 值保留，保存时原值照旧写回，不清空）；quotaThrottle 关时恢复可编辑。 -->
+<!-- 中文注释: 与超量限速互斥但不死锁：仅当 quotaThrottle 开且 speedLimit 为 0 时本输入框
+     置 disabled；两者都已设置时保持可编辑（可清零退出），后端独立限速优先。 -->
     <a-form-item>
         <template slot="label">
             <a-tooltip>
@@ -102,18 +102,20 @@
         <a-input-number
             v-model.number="client.speedLimit"
             :min="0"
-            :disabled="client.quotaThrottle"
+            :disabled="client.quotaThrottle && (client.speedLimit || 0) === 0"
             style="width: 100%">
             <template slot="addonAfter">
                 KB/s
             </template>
         </a-input-number>
-        <span v-if="client.quotaThrottle" style="color: #999; font-size: 12px;">已启用超量限速时独立限速不生效</span>
+        <span v-if="client.quotaThrottle && (client.speedLimit || 0) === 0" style="color: #999; font-size: 12px;">已启用超量限速；如需独立限速请先关闭超量限速</span>
+        <span v-if="client.quotaThrottle && (client.speedLimit || 0) > 0" style="color: #999; font-size: 12px;">独立限速优先于超量限速；超量限速仍防止超量后直接断网</span>
     </a-form-item>
 
 <!-- 中文注释: 增加【超量限速】 quotaThrottle 开关 + quotaSpeed 输入框 -->
-<!-- 中文注释: 与独立限速互斥：speedLimit > 0 时超量字段置 disabled（仅显示层禁用，
-     v-model 值保留，保存时原值照旧写回，不清空）；speedLimit 为 0 时恢复可编辑。 -->
+<!-- 中文注释: 与独立限速互斥但不死锁：仅当 speedLimit > 0 且 quotaThrottle 未开时开关
+     置 disabled；两者都已设置时开关保持可编辑（可关闭退出），后端独立限速优先、
+     超量限速仍防止超量后直接断网。 -->
     <a-form-item>
         <template slot="label">
             <a-tooltip>
@@ -126,8 +128,9 @@
                 </span>
             </a-tooltip>
         </template>
-        <a-switch v-model="client.quotaThrottle" :disabled="(client.speedLimit || 0) > 0"></a-switch>
-        <span v-if="(client.speedLimit || 0) > 0" style="margin-left: 8px; color: #999; font-size: 12px;">已设独立限速时超量限速不生效</span>
+        <a-switch v-model="client.quotaThrottle" :disabled="(client.speedLimit || 0) > 0 && !client.quotaThrottle"></a-switch>
+        <span v-if="(client.speedLimit || 0) > 0 && !client.quotaThrottle" style="margin-left: 8px; color: #999; font-size: 12px;">已设独立限速（优先）；如需超量限速请先将独立限速清零</span>
+        <span v-if="(client.speedLimit || 0) > 0 && client.quotaThrottle" style="margin-left: 8px; color: #999; font-size: 12px;">独立限速优先；超量限速仍防止超量后直接断网</span>
     </a-form-item>
     <a-form-item v-if="client.quotaThrottle">
         <template slot="label">
@@ -144,7 +147,7 @@
         <a-input-number
             v-model.number="client.quotaSpeed"
             :min="0"
-            :disabled="(client.speedLimit || 0) > 0"
+            :disabled="(client.speedLimit || 0) > 0 && !client.quotaThrottle"
             style="width: 100%">
             <template slot="addonAfter">
                 KB/s

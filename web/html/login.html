@@ -43,6 +43,16 @@
   .title {
     font-size: 2rem;
     margin-block-end: 2rem;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .dark select,
+  .dark select option {
+    background-color: var(--dark-color-surface-100, #1f1f1f);
+    color: #fff;
+    color-scheme: dark;
   }
 
   .title b {

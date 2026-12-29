@@ -110,8 +110,8 @@
       <span>{{ i18n "menu.dark" }}</span>
     </a-space>
     <a-space direction="horizontal" size="small">
-      <span>主题预设</span>
-      <select style="background:transparent;color:inherit" :value="themeSwitcher.preset" @change="themeSwitcher.setPreset($event.target.value)">
+      <span>{{ i18n "menu.theme" }}</span>
+      <select style="background:transparent;color:inherit;color-scheme:inherit;max-width:100%" :value="themeSwitcher.preset" @change="themeSwitcher.setPreset($event.target.value)">
         <option value="default">默认墨绿</option>
         <option value="obsidian">曜石黑</option>
         <option value="eye-light">浅色护眼</option>

@@ -162,7 +162,7 @@
         totalGB: 0,
         limitIp: 0,
 
-        <!-- 中文注释: 在这里为批量添加对象增加 speedLimit 属性 -->
+        // 中文注释: 在这里为批量添加对象增加 speedLimit 属性
         speedLimit: 0,
 
         expiryTime: '',
@@ -197,7 +197,7 @@
                 if (clientsBulkModal.subId.length > 0) newClient.subId = clientsBulkModal.subId;
                 newClient.tgId = clientsBulkModal.tgId;
 
-                <!-- 中文注释: 在这里为每个新生成的 client 对象赋值 speedLimit -->
+                // 中文注释: 在这里为每个新生成的 client 对象赋值 speedLimit
                 newClient.speedLimit = clientsBulkModal.speedLimit;
 
                 newClient.security = clientsBulkModal.security;
@@ -224,7 +224,7 @@
             this.confirm = confirm;
             this.quantity = 1;
 
-            <!-- 中文注释: 在这里重置 speedLimit 的值 -->
+            // 中文注释: 在这里重置 speedLimit 的值
             this.speedLimit = 0;
 
             this.totalGB = 0;

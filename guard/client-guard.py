@@ -6,9 +6,15 @@ one-way-idle timeout fields; measured 2026-11-03: no effect on throughput).
 This daemon implements the real thing:
 
 - A client with panel speedLimit > 0 is capped at that value (MB/s) all day.
+  That independent cap takes precedence over the quota tier, but it does
+  not by itself turn the over-quota behaviour into a disconnect: with
+  quotaThrottle on (the default) the client is throttled, never disabled,
+  whatever speedLimit says.
 - A client without speedLimit gets a daily full-speed allowance
   (default 20 GiB/day); once the day's up+down total passes it, the client
   is capped at the quota tier (default 1 MB/s) until local midnight.
+- Only an explicit quotaThrottle=false makes over-quota a disconnect
+  (daily disable, restored at local midnight), speedLimit or not.
 - Caps are enforced by routing the client (Xray routing rule on
   inboundTag+user, added live through the Xray API) to a per-tier SOCKS
   outbound that crosses a loopback relay (one aux Xray), with an HTB class
@@ -21,7 +27,7 @@ Config: /etc/client-guard/config.json
    "overrides": {"<inbound_id>|<email>": {"dailyGB": 50, "tierMBs": 2}}}
 State:  /var/lib/client-guard/state.json   Log: /var/log/client-guard.log
 """
-import hashlib, ipaddress, json, os, re, socket, sqlite3, subprocess, sys, time
+import hashlib, ipaddress, json, os, re, socket, sqlite3, subprocess, sys, tempfile, time
 
 DB = "/etc/x-ui/x-ui.db"
 CFG = "/etc/client-guard/config.json"
@@ -70,16 +76,48 @@ def log(msg):
 
 def load_json(path, default):
     try:
-        return json.load(open(path))
+        with open(path) as f:
+            return json.load(f)
     except Exception:
         return default
 
 
 def save_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
+    # mkstemp in the target directory: no predictable tmp name to
+    # pre-plant as a symlink, and os.replace stays on one filesystem.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                               prefix=os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _tmp_json(body):
+    """Unpredictable /tmp file for an xray api payload (adu bodies carry
+    client credentials, so the old fixed /tmp/cg-*.json names were both
+    a symlink target and world-readable by umask; mkstemp is 0600).
+    Caller unlinks."""
+    fd, path = tempfile.mkstemp(prefix="cg-", suffix=".json", dir="/tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(body, f)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def resolve_api():
@@ -87,7 +125,8 @@ def resolve_api():
     # inbound; fall back to the fleet-standard 62789.
     global APISRV
     try:
-        c = json.load(open("/usr/local/x-ui/bin/config.json"))
+        with open("/usr/local/x-ui/bin/config.json") as f:
+            c = json.load(f)
         for ib in c.get("inbounds", []):
             if ib.get("tag") == "api" and ib.get("port"):
                 APISRV = "127.0.0.1:%d" % ib["port"]
@@ -166,20 +205,41 @@ def api_outbounds():
 def api_add_outbound(tag, ip):
     body = {"outbounds": [{"tag": tag, "protocol": "socks",
                            "settings": {"servers": [{"address": ip, "port": 18080}]}}]}
-    p = "/tmp/cg-out-%s.json" % tag
-    save_json(p, body)
-    r = api("ado", p)
+    p = _tmp_json(body)
+    try:
+        r = api("ado", p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     if r.returncode != 0:
         raise RuntimeError("ado %s failed: %s" % (tag, (r.stderr or r.stdout)[:200]))
+
+
+def api_remove_outbound(tag):
+    # Used when pruning a tier so a later re-provision of the same tier
+    # re-adds the outbound pointing at its (possibly new) relay IP
+    # instead of reusing a stale one. "not found" is success: the goal
+    # state (no such outbound) already holds.
+    r = api("rmo", tag)
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 and "not found" not in out.lower():
+        raise RuntimeError("rmo %s failed: %s" % (tag, out[:200]))
 
 
 def api_add_rule(tag, inbound_tag, email, outbound_tag):
     body = {"routing": {"rules": [{"type": "field", "ruleTag": tag,
                                    "inboundTag": [inbound_tag], "user": [email],
                                    "outboundTag": outbound_tag}]}}
-    p = "/tmp/cg-rule-%s.json" % tag
-    save_json(p, body)
-    r = api("adrules", "-append", p)
+    p = _tmp_json(body)
+    try:
+        r = api("adrules", "-append", p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     if r.returncode != 0:
         raise RuntimeError("adrules %s failed: %s" % (tag, (r.stderr or r.stdout)[:200]))
 
@@ -210,9 +270,14 @@ def tail_rules(block_cn=True):
 def api_add_tail_rule(tag, rule):
     r2 = dict(rule)
     r2["ruleTag"] = tag
-    p = "/tmp/cg-rule-%s.json" % tag
-    save_json(p, {"routing": {"rules": [r2]}})
-    r = api("adrules", "-append", p)
+    p = _tmp_json({"routing": {"rules": [r2]}})
+    try:
+        r = api("adrules", "-append", p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     if r.returncode != 0:
         raise RuntimeError("adrules %s failed: %s" % (tag, (r.stderr or r.stdout)[:200]))
 
@@ -246,7 +311,8 @@ def api_add_user(inbound_tag, email):
     # inbound from the generated config and narrow its clients to this user.
     detour = None
     try:
-        c = json.load(open("/usr/local/x-ui/bin/config.json"))
+        with open("/usr/local/x-ui/bin/config.json") as f:
+            c = json.load(f)
         for ib in c.get("inbounds", []):
             if ib.get("tag") == inbound_tag:
                 for cl in (ib.get("settings") or {}).get("clients") or []:
@@ -258,21 +324,68 @@ def api_add_user(inbound_tag, email):
         detour = None
     if detour is None:
         raise RuntimeError("no config entry for %s/%s" % (inbound_tag, email))
-    p = "/tmp/cg-adu-%s.json" % inbound_tag
-    save_json(p, {"inbounds": [detour]})
-    r = api("adu", p)
+    p = _tmp_json({"inbounds": [detour]})
+    try:
+        r = api("adu", p)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0 or "Added 1 user" not in out or not api_user_present(inbound_tag, email):
         raise RuntimeError("adu %s/%s failed: %s" % (inbound_tag, email, out[:200]))
 
 
-def set_traffic_enable(inbound_id, email, enable):
+def _sync_settings_enable(con, inbound_id, email, enable):
+    """Mirror client_traffics.enable into settings.clients[].enable
+    (the flag the panel toggle renders), inside the caller's
+    transaction. The panel's auto-disable sync (apex71) flips the
+    settings flag to false when it sees an over-total/expired row the
+    guard disabled, so a guard restore that only re-enables the
+    traffic row leaves the toggle OFF and every later guard cycle
+    skipping the client as panel-disabled. Unparseable settings are
+    left untouched: the traffic row stays authoritative."""
+    row = con.execute("SELECT settings FROM inbounds WHERE id=?",
+                      (inbound_id,)).fetchone()
+    if not row:
+        return
+    try:
+        obj = json.loads(row[0] or "{}")
+    except Exception:
+        return
+    changed = False
+    for c in obj.get("clients") or []:
+        if isinstance(c, dict) and c.get("email") == email \
+                and c.get("enable", True) is not enable:
+            c["enable"] = enable
+            changed = True
+    if changed:
+        con.execute("UPDATE inbounds SET settings=? WHERE id=?",
+                    (json.dumps(obj, indent=2, ensure_ascii=False),
+                     inbound_id))
+
+
+def set_traffic_enable(inbound_id, email, enable, sync_settings=False):
+    # sync_settings is set on guard RESTORES only. A guard daily-disable
+    # deliberately does not flip settings.clients[].enable: that flip is
+    # the disable-watchdog's restart trigger, and the guard already
+    # removed the live user and killed bulk sockets itself -- flipping
+    # it would restart x-ui (dropping every tunnel) for each daily
+    # disable. Restores flip it back to true to undo the panel's own
+    # auto-disable sync (see _sync_settings_enable).
     con = sqlite3.connect(DB, timeout=5)
     con.execute("PRAGMA busy_timeout=5000")
     try:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("UPDATE client_traffics SET enable=? WHERE inbound_id=? AND email=?",
                     (1 if enable else 0, inbound_id, email))
+        if sync_settings:
+            _sync_settings_enable(con, inbound_id, email, enable)
         con.commit()
+    except Exception:
+        con.rollback()
+        raise
     finally:
         con.close()
 
@@ -280,7 +393,8 @@ def set_traffic_enable(inbound_id, email, enable):
 def config_client_entry(inbound_tag, email):
     """The protocol-complete client object from the generated xray config."""
     try:
-        c = json.load(open("/usr/local/x-ui/bin/config.json"))
+        with open("/usr/local/x-ui/bin/config.json") as f:
+            c = json.load(f)
         for ib in c.get("inbounds", []):
             if ib.get("tag") == inbound_tag:
                 for cl in (ib.get("settings") or {}).get("clients") or []:
@@ -290,6 +404,21 @@ def config_client_entry(inbound_tag, email):
         pass
     return None
 
+
+
+def _norm_ip(host):
+    """Canonical form for comparing socket peers with access-log
+    destinations: an IPv4-mapped IPv6 address (::ffff:a.b.c.d, as ss
+    reports it on dual-stack sockets) must match the plain a.b.c.d the
+    access log / resolver produced, and vice versa. Non-IP input is
+    returned unchanged."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
 
 
 _ACC_RE = re.compile(
@@ -327,13 +456,13 @@ def _client_dest_ips(live_em, minutes=120):
     for h in hosts:
         try:
             ipaddress.ip_address(h)
-            ips.add(h)
+            ips.add(_norm_ip(h))
             continue
         except ValueError:
             pass
         try:
             for info in socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP):
-                ips.add(info[4][0])
+                ips.add(_norm_ip(info[4][0]))
         except Exception:
             continue
     return ips
@@ -352,12 +481,17 @@ def _split_addrport(s):
     return host, int(port)
 
 
-def force_reconnect(key, live_em):
+def force_reconnect(key, live_em, allow_readd=True):
     # No access.log: cannot attribute bulk sockets. rmu+adu drops existing
     # (pre-throttle/mux) connections; reconnects hit the throttle rule.
     # Guard against config.json/DB divergence: if adu cannot rebuild the
     # user (no config entry), do NOT rmu -- that would kick the client
     # offline until reconcile. Skip instead.
+    # allow_readd=False for a daily-DISABLED client: the user was just
+    # removed on purpose, so this must never adu it back (the old code
+    # re-added disabled clients whenever the access log was absent,
+    # silently undoing the disable). rmu alone is still safe/useful
+    # there -- it enforces the removal if anything re-added the user.
     try:
         iid = int(str(key).split("|", 1)[0])
     except Exception:
@@ -365,28 +499,42 @@ def force_reconnect(key, live_em):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
     con.execute("PRAGMA busy_timeout=5000")
     try:
-        row = con.execute("SELECT port FROM inbounds WHERE id=?", (iid,)).fetchone()
+        row = con.execute("SELECT port, listen, tag FROM inbounds WHERE id=?",
+                          (iid,)).fetchone()
     finally:
         con.close()
     if not row:
         return 0
-    itag = inbound_tags().get(row[0], "inbound-%s" % row[0])
-    if config_client_entry(itag, live_em) is None:
+    port, listen, db_tag = row
+    itag = db_tag or inbound_tags().get((_norm_listen(listen), port),
+                                        "inbound-%s" % port)
+    if allow_readd and config_client_entry(itag, live_em) is None:
         log("force-reconnect %s skipped: no config entry for %s/%s, "
             "rmu would strand client" % (key, itag, live_em))
         return 0
     api_remove_user(itag, live_em)
+    if not allow_readd:
+        log("force-reconnect %s on %s (rmu only, client disabled, "
+            "no access.log)" % (key, itag))
+        return 1
     time.sleep(1)
     api_add_user(itag, live_em)
     log("force-reconnect %s on %s (rmu+adu, no access.log)" % (key, itag))
     return 1
 
-def kill_bulk_conns(key, live_em, reason, inbound_ports):
-    """Kill this client's established bulk outbound sockets. Returns count."""
+def kill_bulk_conns(key, live_em, reason, inbound_ports, allow_readd=True):
+    """Kill this client's established bulk outbound sockets. Returns count.
+
+    allow_readd=False when the client is daily-disabled (the DISABLE
+    transition itself, or a kill-watch round for a guardDisabled key):
+    the no-access-log fallback must not adu the user back. reason
+    "disable" forces it off regardless of what the caller passed."""
+    if reason == "disable":
+        allow_readd = False
     try:
         dest_ips = _client_dest_ips(live_em)
         if not dest_ips:
-            return force_reconnect(key, live_em)
+            return force_reconnect(key, live_em, allow_readd=allow_readd)
         r = subprocess.run(["ss", "-tinp", "state", "established"],
                            capture_output=True, text=True, timeout=15)
         lines = r.stdout.splitlines()
@@ -405,14 +553,17 @@ def kill_bulk_conns(key, live_em, reason, inbound_ports):
             if lport in inbound_ports:
                 continue  # inbound side, not an outbound bulk transfer
             try:
-                lip = ipaddress.ip_address(lhost)
-                pip = ipaddress.ip_address(phost)
+                # normalize ::ffff:a.b.c.d before the loopback/private
+                # checks and the dest match: the mapped form of a
+                # loopback/private IPv4 is not flagged as such itself
+                lip = ipaddress.ip_address(_norm_ip(lhost))
+                pip = ipaddress.ip_address(_norm_ip(phost))
             except ValueError:
                 continue
             if lip.is_loopback or pip.is_loopback or pip.is_private \
                     or pip.is_link_local:
                 continue  # relay / internal traffic, already shaped
-            if phost not in dest_ips:
+            if _norm_ip(phost) not in dest_ips:
                 continue  # not a destination of this client: hands off
             info = lines[i + 1] if i + 1 < len(lines) else ""
             mb = re.search(r"bytes_received:(\d+)", info)
@@ -458,19 +609,79 @@ def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
 
 
+def _tc_existing_filters():
+    """{prio: [(flowid_classid, match_hex, mask_hex, at_offset), ...]}
+    parsed from `tc filter show`. Empty dict if tc cannot be read --
+    callers then fall back to delete+add, the old behaviour."""
+    try:
+        r = run(["tc", "filter", "show", "dev", "lo", "parent", "1:"])
+    except Exception:
+        return {}
+    if r.returncode != 0:
+        return {}
+    out = {}
+    cur = None
+    for line in r.stdout.splitlines():
+        m = re.search(r"\bpref (\d+)\b.*\bflowid 1:(\d+)\b", line)
+        if m:
+            cur = (int(m.group(1)), int(m.group(2)))
+            continue
+        m = re.search(r"\bmatch ([0-9a-fA-F]+)/([0-9a-fA-F]+) at (\d+)\b", line)
+        if m and cur is not None:
+            prio, classid = cur
+            out.setdefault(prio, []).append(
+                (classid, m.group(1).lower(), m.group(2).lower(),
+                 int(m.group(3))))
+            cur = None
+    return out
+
+
+def _tc_filter_ok(existing, prio, direction, ip, classid):
+    # u32 match ip dst lands at IPv4 header offset 16, src at 12.
+    want_at = 16 if direction == "dst" else 12
+    try:
+        want_hex = socket.inet_aton(ip).hex()
+    except OSError:
+        return False
+    return existing.get(prio) == [(classid, want_hex, "ffffffff", want_at)]
+
+
+def _tc_remove_tier(t):
+    """Drop a pruned tier's filters and HTB class from lo."""
+    try:
+        for prio in (t["prio"], t["prio"] + 1):
+            run(["tc", "filter", "del", "dev", "lo", "parent", "1:",
+                 "protocol", "ip", "prio", str(prio)])
+        run(["tc", "class", "del", "dev", "lo", "parent", "1:",
+             "classid", "1:%d" % t["classid"]])
+    except Exception:
+        pass
+
+
 def ensure_tc(tiers):
     """tiers: {tierKBs: {"ip":..., "classid": int, "prio": int}}"""
     run(["tc", "qdisc", "replace", "dev", "lo", "root", "handle", "1:", "htb", "default", "999"])
     run(["tc", "class", "replace", "dev", "lo", "parent", "1:", "classid", "1:999",
          "htb", "rate", "10000mbit"])
+    existing = _tc_existing_filters()
     for kbs, t in tiers.items():
         kbit = max(8, round(kbs * 8))
         run(["tc", "class", "replace", "dev", "lo", "parent", "1:",
              "classid", "1:%d" % t["classid"], "htb", "rate", "%dkbit" % kbit, "ceil", "%dkbit" % kbit, "burst", "256kb", "cburst", "256kb"])
         # tc filter replace without a handle accumulates duplicates every
-        # cycle (2220 filters seen on RN, src filter lost, throttle dead).
-        # Delete by prio first, then add dst+src.
+        # cycle (2220 filters seen on RN, src filter lost, throttle dead),
+        # so filters are delete-by-prio + add -- but only when the live
+        # filter is not already exactly the desired one. The old code
+        # deleted and re-added every filter every 10s cycle, leaving a
+        # recurring window with no filter (unshaped relay traffic) even
+        # in steady state; a handle-based replace would close it too,
+        # but the u32 handle syntax could not be verified against a
+        # kernel with tc support, so steady state now touches nothing
+        # and the del/add window exists only on an actual change (or
+        # when duplicates/wrong filters need cleaning).
         for prio, direction in ((t["prio"], "dst"), (t["prio"] + 1, "src")):
+            if _tc_filter_ok(existing, prio, direction, t["ip"], t["classid"]):
+                continue
             run(["tc", "filter", "del", "dev", "lo", "parent", "1:",
                  "protocol", "ip", "prio", str(prio)])
             run(["tc", "filter", "add", "dev", "lo", "parent", "1:",
@@ -539,12 +750,51 @@ def read_clients():
         con.close()
 
 
+def _norm_listen(listen):
+    # Wildcard listens are spelled "", "0.0.0.0", "::" or "::0"
+    # depending on whether the DB or the generated config wrote them;
+    # they all mean the same socket for tag lookup. A specific listen
+    # address is kept verbatim -- it is what disambiguates two
+    # inbounds sharing one port.
+    listen = str(listen or "").strip().strip("[]")
+    return "" if listen in ("", "0.0.0.0", "::", "::0") else listen
+
+
 def inbound_tags():
+    """{(normalized_listen, port): tag} from the generated xray config.
+
+    Keying by port alone (the old code) collides when two inbounds
+    share a port on different listen addresses -- the panel tags those
+    inbound-<listen>:<port> -- and the guard then throttled/restored
+    users on whichever inbound won the dict slot. Callers prefer the
+    DB tag (unique per inbound) and use this only as a fallback."""
     try:
-        c = json.load(open("/usr/local/x-ui/bin/config.json"))
-        return {ib.get("port"): ib.get("tag") for ib in c.get("inbounds", []) if ib.get("tag")}
+        with open("/usr/local/x-ui/bin/config.json") as f:
+            c = json.load(f)
+        return {(_norm_listen(ib.get("listen")), ib.get("port")): ib.get("tag")
+                for ib in c.get("inbounds", []) if ib.get("tag")}
     except Exception:
         return {}
+
+
+def read_inbound_meta():
+    """({inbound_id: port}, {inbound_id: listen}, {inbound_id: tag})
+    from the panel DB; empty dicts on read failure."""
+    port_by, listen_by, tag_by = {}, {}, {}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+        con.execute("PRAGMA busy_timeout=5000")
+        try:
+            for iid, port, listen, tag in con.execute(
+                    "SELECT id, port, listen, tag FROM inbounds"):
+                port_by[iid] = port
+                listen_by[iid] = listen
+                tag_by[iid] = tag
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return port_by, listen_by, tag_by
 
 
 def tier_tag(kbs):
@@ -555,7 +805,17 @@ def rule_tag(key, kbs):
     return "cg-%s-%d" % (hashlib.sha1(key.encode()).hexdigest()[:10], kbs)
 
 
+# Seconds between the starts of the last two cycles, i.e. the real
+# interval the traffic deltas in cycle() were accumulated over
+# (POLL + however long the previous cycle itself took). Kept in
+# memory only: the old code persisted it as st["_dt"], so after a
+# restart/downtime the first cycle judged growth against a stale
+# interval from before the outage.
+_CYCLE_DT = POLL
+
+
 def main():
+    global _CYCLE_DT
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     os.makedirs("/opt/client-guard", exist_ok=True)
     st = load_json(STATE, {})
@@ -565,15 +825,19 @@ def main():
     st.setdefault("tiers", {})   # str(kbs) -> {"ip","classid","prio"}
     st.setdefault("guardDisabled", {})  # key -> {"tag","clientCfg"} disabled by guard for daily overage
     st.setdefault("killWatch", {})  # key -> {"until","rounds","kbs"} post-throttle bulk-kill watch
+    st.pop("_dt", None)  # legacy persisted interval; see _CYCLE_DT
     resolve_api()
     log("client-guard started (date %s, %d tracked clients)" % (st["date"], len(st["totals"])))
+    prev_t0 = None
     while True:
-        _t0=time.time()
+        t0 = time.time()
+        if prev_t0 is not None:
+            _CYCLE_DT = max(POLL, t0 - prev_t0)
+        prev_t0 = t0
         try:
             cycle(st)
         except Exception as e:
             log("cycle error: %r" % e)
-        st["_dt"]=max(POLL, time.time()-_t0+POLL)
         save_json(STATE, st)
         time.sleep(POLL)
 
@@ -609,13 +873,17 @@ def cycle(st):
                 rec = st["guardDisabled"].pop(key)
                 c = clients[key]
                 try:
-                    set_traffic_enable(c["inbound"], c["email"], True)
+                    set_traffic_enable(c["inbound"], c["email"], True,
+                                       sync_settings=True)
                     try:
-                        api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
+                        if not api_user_present(rec["tag"],
+                                                live_email(c["email"], c["inbound"])):
+                            api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
                     except Exception:
                         run(["systemctl", "restart", "x-ui"])
                     log("traffic reset detected: daily-disable lifted for %s" % key)
                 except Exception as e:
+                    st["guardDisabled"][key] = rec  # retry next cycle
                     log("reset-restore failed for %s: %r" % (key, e))
             else:
                 log("traffic reset detected: daily total cleared for %s" % key)
@@ -626,25 +894,30 @@ def cycle(st):
         if key not in traffics:
             del st["last"][key]
 
-    tags_by_port = inbound_tags()
-    port_by_inbound = {}
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
-        con.execute("PRAGMA busy_timeout=5000")
-        for iid, port in con.execute("SELECT id, port FROM inbounds"):
-            port_by_inbound[iid] = port
-        con.close()
-    except Exception:
-        pass
+    tags_by_lp = inbound_tags()
+    port_by_inbound, listen_by_inbound, tag_by_inbound = read_inbound_meta()
 
     def itag_of(c):
-        port = port_by_inbound.get(c["inbound"])
-        return tags_by_port.get(port, "inbound-%s" % port)
+        # DB tag first (unique per inbound, and the live tag after an
+        # edit); generated-config lookup keyed by (listen, port) as
+        # fallback -- never by port alone, which collides for
+        # same-port inbounds on different listen addresses.
+        iid = c["inbound"]
+        port = port_by_inbound.get(iid)
+        return (tag_by_inbound.get(iid)
+                or tags_by_lp.get((_norm_listen(listen_by_inbound.get(iid)), port))
+                or "inbound-%s" % port)
 
     def quota_active(c):
-        # over-quota throttle governs only clients without a concrete
-        # independent limit and with the switch not explicitly off
-        return not (c["speedLimit"] > 0) and c["quotaThrottle"]
+        # The over-quota THROTTLE switch alone decides throttle vs
+        # disconnect. speedLimit must not leak into this: the old
+        # `not speedLimit>0 and quotaThrottle` made every client with
+        # an independent limit quota-inactive, so at the daily quota
+        # (totalGB, or the default daily allowance when totalGB==0)
+        # it was DISABLED outright even with quotaThrottle on.
+        # speedLimit precedence lives in the desired-tier selection
+        # below (independent cap wins over the quota tier), not here.
+        return bool(c["quotaThrottle"])
 
     def quota_bytes(key, c=None):
         # Daily quota in bytes. Priority: explicit override dailyGB >
@@ -675,18 +948,32 @@ def cycle(st):
             if c["expiryTime"] and c["expiryTime"] < int(time.time() * 1000):
                 continue  # expired meanwhile; the panel owns it now
             trow = traffics.get(key)
-            if (not quota_active(c)) and c["totalGB"] > 0 and trow is not None \
-                    and (trow[0] + trow[1]) >= c["totalGB"]:
+            over_total = bool(c["totalGB"] > 0 and trow is not None
+                              and (trow[0] + trow[1]) >= c["totalGB"])
+            if (not quota_active(c)) and over_total:
                 continue  # still over the total cap; the panel keeps it disabled
+            if not c["enable"] and not (quota_active(c) and over_total):
+                # Settings flag off without the panel auto-disable
+                # signature (over total while quotaThrottle was off,
+                # since turned on): a manual/panel disable that
+                # happened while guard-disabled. Restoring would
+                # re-add the live user behind an OFF toggle.
+                log("daily-disable not restored for %s: settings enable "
+                    "is off (manual/panel disable)" % key)
+                continue
             try:
-                set_traffic_enable(c["inbound"], c["email"], True)
+                set_traffic_enable(c["inbound"], c["email"], True,
+                                   sync_settings=True)
+                tag = itag_of(c)
                 try:
-                    api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
+                    if not api_user_present(tag, live_email(c["email"], c["inbound"])):
+                        api_add_user(tag, live_email(c["email"], c["inbound"]))
                 except Exception as e:
                     log("adu restore failed for %s (%r); will restart x-ui" % (key, e))
                     need_restart = True
                 log("daily-disable lifted: %s" % key)
             except Exception as e:
+                st["guardDisabled"][key] = rec  # retry next cycle
                 log("restore failed for %s: %r" % (key, e))
         if need_restart:
             run(["systemctl", "restart", "x-ui"])
@@ -699,30 +986,59 @@ def cycle(st):
     # day rollover above). Clients the guard disabled are remembered so the
     # guard never touches anyone disabled by the panel or the user.
     for key, c in clients.items():
-        if not c["enable"]:
-            continue
         trow = traffics.get(key)
         if trow is None:
             continue
         if key in st["guardDisabled"]:
-            # if the over-quota throttle got switched on meanwhile, restore now
-            if quota_active(c) and trow[2] == 0:
+            over_total = bool(c["totalGB"] > 0
+                              and (trow[0] + trow[1]) >= c["totalGB"])
+            # If the over-quota throttle got switched on meanwhile,
+            # restore now. The settings flag may be false from the
+            # panel's auto-disable sync (only possible over total
+            # while quotaThrottle was off); that signature is not a
+            # manual disable -- a manual toggle-off of an over-total
+            # client whose toggle already showed OFF is not a thing.
+            if quota_active(c) and trow[2] == 0 and (c["enable"] or over_total):
                 rec = st["guardDisabled"].pop(key)
                 try:
-                    set_traffic_enable(c["inbound"], c["email"], True)
-                    api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
+                    set_traffic_enable(c["inbound"], c["email"], True,
+                                       sync_settings=True)
+                    tag = itag_of(c)
+                    if not api_user_present(tag, live_email(c["email"], c["inbound"])):
+                        api_add_user(tag, live_email(c["email"], c["inbound"]))
                     log("daily-disable lifted early (quota throttle enabled): %s" % key)
                 except Exception as e:
+                    st["guardDisabled"][key] = rec  # retry next cycle
                     log("early restore failed for %s: %r" % (key, e))
                 continue
             if trow[2] == 0:
                 continue  # still disabled, nothing to do
+            if quota_active(c):
+                # Came back externally (panel toggle/reset) with the
+                # throttle on: the guard-disable record is stale.
+                # Dropping it matters -- a stale record would make
+                # the kill-watch treat a throttled client as disabled
+                # and day-rollover "restore" an already-live user.
+                st["guardDisabled"].pop(key)
+                log("daily-disable record dropped for %s: client re-enabled "
+                    "externally, quota throttle on" % key)
+                continue
             # client came back to life externally while still over the daily
             # quota -> fall through and disable it again
+        if not c["enable"]:
+            continue
         if quota_active(c):
             continue
         if trow[2] == 0:
             continue  # already disabled by panel/user; not ours to manage
+        if key in st["guardDisabled"] \
+                and st["totals"].get(key, 0) < quota_bytes(key, c):
+            # Re-enabled externally and back under the daily quota:
+            # stale record (it would block user-membership reconcile).
+            st["guardDisabled"].pop(key)
+            log("daily-disable record dropped for %s: client re-enabled "
+                "externally, under daily quota" % key)
+            continue
         if st["totals"].get(key, 0) >= quota_bytes(key, c):
             tag = itag_of(c)
             try:
@@ -733,7 +1049,8 @@ def cycle(st):
                 log("daily-quota DISABLE: %s (used %.2f GiB >= %.2f GiB, quota throttle off)"
                     % (key, st["totals"].get(key, 0) / GIB, quota_bytes(key, c) / GIB))
                 kill_bulk_conns(key, live_email(c["email"], c["inbound"]),
-                                "disable", set(port_by_inbound.values()))
+                                "disable", set(port_by_inbound.values()),
+                                allow_readd=False)
                 st["killWatch"][key] = {"until": time.time() + KILL_WATCH_SECONDS,
                                         "rounds": 0, "kbs": 0}
             except Exception as e:
@@ -743,6 +1060,12 @@ def cycle(st):
     now_ms = int(time.time() * 1000)
     desired = {}
     for key, c in clients.items():
+        if key in st["guardDisabled"]:
+            # Daily-disabled (possibly seconds ago in this same cycle:
+            # the traffics snapshot still shows enable=1). Never
+            # throttle-rule a disabled client -- the rule-add bulk
+            # kill's no-access-log fallback would adu the user back.
+            continue
         if not c["enable"]:
             continue
         trow = traffics.get(key)
@@ -752,8 +1075,11 @@ def cycle(st):
             continue  # expired: panel owns it; never throttle, stale rules get cleaned
         ov = overrides.get(key, {})
         if c["speedLimit"] > 0:
-            # A concrete independent limit takes over completely:
-            # the over-quota throttle does not apply to this client at all.
+            # A concrete independent limit takes precedence as the
+            # cap tier (over-quota does not drop the client to the
+            # quota tier) -- but with quotaThrottle on it is still
+            # only ever throttled, never daily-disabled (quota_active
+            # above); with quotaThrottle off the disable loop owns it.
             desired[key] = int(c["speedLimit"])
         elif c["quotaThrottle"]:
             qkbs = int(ov.get("quotaKBs", c["quotaSpeed"] or def_quota_kbs))
@@ -765,22 +1091,80 @@ def cycle(st):
             if over_daily or over_total:
                 desired[key] = qkbs
 
-    # tier resource allocation (stable per tier)
+    # Tier resource allocation (stable per tier while wanted), with
+    # pruning: tiers nobody wants any more used to leak forever --
+    # state entry, aux relay inbound, HTB class/filters and the xray
+    # outbound all stayed, and their 127.0.0.x/classid stayed reserved.
+    # Pruning removes tc + outbound and frees the allocation; if the
+    # outbound cannot be removed the allocation is KEPT reserved (its
+    # ip must not be handed to another tier while a stale outbound
+    # still points at it) and pruning retries next cycle.
+    def _tier_valid(t):
+        try:
+            ip = ipaddress.ip_address(t["ip"])
+            cls = int(t["classid"])
+            prio = int(t["prio"])
+        except Exception:
+            return False
+        return (str(ip).startswith("127.0.0.")
+                and 11 <= int(str(ip).rsplit(".", 1)[1]) <= 254
+                and cls > 0 and cls != 999 and prio >= 0)
+
     want_tiers = sorted(set(desired.values()))
+    want_set = set(want_tiers)
+    pruned_any = False
+    bad_tiers = set()  # wanted but unusable allocation, outbound stuck
+    for sk in list(st["tiers"]):
+        t = st["tiers"][sk]
+        try:
+            kbs = int(sk)
+        except Exception:
+            kbs = None
+        if kbs in want_set and _tier_valid(t):
+            continue
+        pruned_any = True
+        _tc_remove_tier(t)
+        try:
+            if kbs is not None:
+                api_remove_outbound(tier_tag(kbs))
+        except Exception as e:
+            if kbs in want_set:
+                bad_tiers.add(kbs)
+            if isinstance(t, dict) and not t.get("pruneFailed"):
+                t["pruneFailed"] = True
+                log("tier %s prune incomplete (%r); allocation kept "
+                    "reserved, will retry" % (sk, e))
+            continue
+        del st["tiers"][sk]
+        log("tier %s KB/s pruned (no longer wanted or invalid allocation)" % sk)
+
     tiers = {}
-    used_ip = {v["ip"] for v in st["tiers"].values()}
-    used_cls = {v["classid"] for v in st["tiers"].values()}
+    used_ip = {v["ip"] for v in st["tiers"].values() if isinstance(v, dict) and "ip" in v}
+    used_cls = {v["classid"] for v in st["tiers"].values()
+                if isinstance(v, dict) and "classid" in v}
     for kbs in want_tiers:
+        if kbs in bad_tiers:
+            continue
         sk = str(kbs)
         if sk in st["tiers"]:
             tiers[kbs] = st["tiers"][sk]
+            if isinstance(tiers[kbs], dict):
+                tiers[kbs].pop("pruneFailed", None)
             continue
         n = 11
         while "127.0.0.%d" % n in used_ip:
             n += 1
+        if n > 254:
+            # 127.0.0.255+ is not a usable relay address; fail open
+            # for this tier rather than provision a broken one.
+            log("tier %d KB/s NOT provisioned: no free 127.0.0.x relay "
+                "address (<=254)" % kbs)
+            continue
         ip = "127.0.0.%d" % n
         cls = 100
-        while cls in used_cls:
+        while cls in used_cls or cls == 999:
+            # 999 is the HTB default class; a tier landing on it would
+            # overwrite the default rate and cap all unshaped traffic.
             cls += 1
         t = {"ip": ip, "classid": cls, "prio": 10 + 2 * (cls - 100)}
         st["tiers"][sk] = t
@@ -788,21 +1172,19 @@ def cycle(st):
         used_ip.add(ip)
         used_cls.add(cls)
         log("tier %d KB/s provisioned at %s (class %d)" % (kbs, ip, cls))
+    if len(tiers) != len(want_tiers):
+        # Unprovisionable tiers: drop those clients from desired
+        # (fail open) instead of pointing rules at a missing/stale
+        # outbound, which would blackhole them.
+        desired = {k: v for k, v in desired.items() if v in tiers}
+        want_tiers = sorted(tiers)
 
-    if tiers:
+    if tiers or pruned_any:
         write_aux(tiers, block_cn)
         ensure_tc(tiers)
 
-    tags_by_port = inbound_tags()
-    port_by_inbound = {}
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
-        con.execute("PRAGMA busy_timeout=5000")
-        for iid, port in con.execute("SELECT id, port FROM inbounds"):
-            port_by_inbound[iid] = port
-        con.close()
-    except Exception:
-        pass
+    tags_by_lp = inbound_tags()
+    port_by_inbound, listen_by_inbound, tag_by_inbound = read_inbound_meta()
 
     # reconcile xray API state
     have_rules = api_rules()
@@ -818,9 +1200,7 @@ def cycle(st):
     want_rules = {}
     for key, kbs in desired.items():
         c = clients[key]
-        port = port_by_inbound.get(c["inbound"])
-        itag = tags_by_port.get(port, "inbound-%s" % port)
-        want_rules[rule_tag(key, kbs)] = (itag, live_email(c["email"], c["inbound"]), tier_tag(kbs), key, kbs)
+        want_rules[rule_tag(key, kbs)] = (itag_of(c), live_email(c["email"], c["inbound"]), tier_tag(kbs), key, kbs)
     for tag, (itag, email, otag, key, kbs) in want_rules.items():
         if have_rules.get(tag) != otag:
             try:
@@ -829,7 +1209,8 @@ def cycle(st):
                 api_add_rule(tag, itag, email, otag)
                 log("throttle ON: %s -> %d KB/s" % (key, kbs))
                 kill_bulk_conns(key, email, "throttle",
-                                set(port_by_inbound.values()))
+                                set(port_by_inbound.values()),
+                                allow_readd=key not in st.get("guardDisabled", {}))
                 st["killWatch"][key] = {
                     "until": time.time() + KILL_WATCH_SECONDS,
                     "rounds": 0, "kbs": kbs}
@@ -857,21 +1238,47 @@ def cycle(st):
     tpl_tags = [t for t in order if t.startswith("guard-tpl-")]
     if cg_idx and tpl_tags and min(order.index(t) for t in tpl_tags) < max(cg_idx):
         try:
-            cfg = json.load(open("/usr/local/x-ui/bin/config.json"))
+            # NOT named cfg: that is the guard config dict for this
+            # cycle, and shadowing it here would corrupt any later
+            # use in the cycle.
+            with open("/usr/local/x-ui/bin/config.json") as f:
+                tpl_cfg = json.load(f)
             bodies = {r.get("ruleTag"): r for r in
-                      cfg.get("routing", {}).get("rules", [])
+                      tpl_cfg.get("routing", {}).get("rules", [])
                       if str(r.get("ruleTag", "")).startswith("guard-tpl-")}
         except Exception:
             bodies = {}
         for t in tpl_tags:
             if t not in bodies:
+                # No body to re-append: removing it would lose the
+                # rule for good, leaving it lets capped traffic
+                # bypass via this rule. Leave it and say so.
+                log("template rule %s has no body in config.json; "
+                    "leaving it in place (throttle bypass possible)" % t)
                 continue
             try:
                 api_remove_rule(t)
-                api_add_tail_rule(t, bodies[t])
-                log("template rule %s moved after throttle rules" % t)
             except Exception as e:
                 log("template rule move failed for %s (%r); will retry next cycle" % (t, e))
+                continue
+            # Removed: the re-append MUST land. Unlike tail/cg rules
+            # this does not self-heal next cycle -- tpl_tags comes
+            # from live rules, so a lost template rule is never
+            # noticed again. Retry once immediately, then log loudly.
+            for attempt in range(2):
+                try:
+                    api_add_tail_rule(t, bodies[t])
+                    log("template rule %s moved after throttle rules" % t)
+                    break
+                except Exception as e:
+                    if attempt == 0:
+                        log("template rule %s re-append failed (%r); "
+                            "retrying once" % (t, e))
+                        time.sleep(1)
+                    else:
+                        log("template rule %s LOST: removed but re-append "
+                            "failed twice (%r); xray restart or template "
+                            "reload needed to restore it" % (t, e))
 
     # tail-rule maintenance: all cg-* throttle rules first, then the
     # guard tail rules in TAIL_RULES order. Any disorder is fixed by
@@ -923,7 +1330,7 @@ def cycle(st):
     # was throttled long ago, so enforcement does not depend on catching
     # the transition cycle.
     def over_cap_growth(key, kbs):
-        cap_bytes = max(kbs, 0) * 1024 * max(POLL, st.get("_dt", POLL))
+        cap_bytes = max(kbs, 0) * 1024 * max(POLL, _CYCLE_DT)
         return deltas.get(key, 0) > cap_bytes * 13 // 10 + 2 * 1024 * 1024
 
     for key, kbs in desired.items():
@@ -954,7 +1361,8 @@ def cycle(st):
             log("kill-bulk watch %s: still growing %.0f MiB/cycle over cap, "
                 "round %d" % (key, deltas.get(key, 0) / 1048576, w["rounds"]))
             kill_bulk_conns(key, live_email(c["email"], c["inbound"]),
-                            "watch", set(port_by_inbound.values()))
+                            "watch", set(port_by_inbound.values()),
+                            allow_readd=key not in st.get("guardDisabled", {}))
         elif time.time() > w["until"]:
             del st["killWatch"][key]
 
@@ -973,9 +1381,7 @@ def cycle(st):
             continue
         if c["expiryTime"] and c["expiryTime"] < now_ms:
             continue
-        port = port_by_inbound.get(c["inbound"])
-        itag = tags_by_port.get(port, "inbound-%s" % port)
-        by_tag.setdefault(itag, []).append(live_email(c["email"], c["inbound"]))
+        by_tag.setdefault(itag_of(c), []).append(live_email(c["email"], c["inbound"]))
     for itag, emails in by_tag.items():
         try:
             r = api("inbounduser", "-tag=" + itag)

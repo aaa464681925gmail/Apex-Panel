@@ -90,6 +90,10 @@
                 ? this.inbound.stream.finalmask.quicParams : null;
             this.hopEnabled = !!((this.dbInbound.remark && this.dbInbound.remark.indexOf('Hysteria2-跳跃-') === 0)
                 || (_qp && _qp.udpHopEnabled));
+            // Reset to defaults first so a previous inbound's hop
+            // range/interval never leaks into a fresh/single-port one.
+            this.hopRange = '20000-30000';
+            this.hopInterval = 30;
             if (_qp && _qp.udpHopPorts) this.hopRange = _qp.udpHopPorts;
             if (_qp && _qp.udpHopInterval) this.hopInterval = _qp.udpHopInterval;
             this.realityScannerVisible = false;

@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"sync"
 
-	"x-ui/logger"
 	"x-ui/xray"
 )
 
@@ -56,8 +55,11 @@ var (
 	// 另：日志里的邮箱带入站后缀（email#入站 id），存 last-seen 时剥
 	// 后缀按原邮箱记——后缀本身就是归属信号，last-seen 只给无后缀的
 	// 老数据回退用。
-	attribTagRegex   = regexp.MustCompile(`\[(inbound-[^\s\]]+)\s*(?:->|>>)`)
-	attribEmailRegex = regexp.MustCompile(`email: ([^ ]+)`)
+	// 入站 tag 不一定是 inbound-*：自定义 tag（手改 xray 模板/入站 tag）
+	// 同样出现在 [tag -> outbound] 里，只认 inbound- 前缀会让这类入站
+	// 永远没有 last-seen 信号、多入站客户端无法归属。认任意无空白 tag。
+	attribTagRegex   = regexp.MustCompile(`\[([^\s\]]+)\s*(?:->|>>)`)
+	attribEmailRegex = regexp.MustCompile(`email: ([^\s]+)`)
 )
 
 // RefreshTrafficAttribution 增量读取 access log，更新 email -> 入站 tag。
@@ -98,24 +100,24 @@ func RefreshTrafficAttribution() {
 		return
 	}
 
-	scanner := bufio.NewScanner(file)
-	// 单行可能很长，放大 buffer，避免长行被截断导致漏解析。
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	// 只消费完整行（以 \n 结尾），位置按实际消费字节推进。旧写法扫完
+	// 后 Seek(0, END) 取文件尾作新位置：扫描期间新追加的行会被直接
+	// 跳过永远不解析；最后一行写了一半时 scanner 也会把它当完整行
+	// 消费掉，补齐的后半截下轮变成残行。半行留到下轮再读。
+	reader := bufio.NewReaderSize(file, 64*1024)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			// EOF（含半行）或读错误：已消费的完整行位置已推进，
+			// 半行不推进，下轮从行首重读。
+			break
+		}
+		attribPosition += int64(len(line))
 		tagMatch := attribTagRegex.FindStringSubmatch(line)
 		emailMatch := attribEmailRegex.FindStringSubmatch(line)
 		if len(tagMatch) > 1 && len(emailMatch) > 1 {
 			attribLastSeen[xray.StripXrayEmailSuffix(emailMatch[1])] = tagMatch[1]
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		logger.Debug("traffic attribution: access log scan error:", err)
-	}
-
-	pos, err := file.Seek(0, 2)
-	if err == nil {
-		attribPosition = pos
 	}
 }
 

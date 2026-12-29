@@ -92,6 +92,17 @@ func ParseHopRange(s string) (int, int, error) {
 	return start, end, nil
 }
 
+// ValidateHopConfig 只校验不回写：参数是值传递，IntervalSec=0 时在这里
+// 补的默认值传不回调用方（controller 也在调用本函数，签名不能只改
+// 本文件），所以本文件内的调用方须先经 normalizeHopConfig 补默认值，
+// 否则结果/状态里 Interval 会是 0、写进 state 文件的也是 0。
+func normalizeHopConfig(c HopConfig) HopConfig {
+	if c.IntervalSec == 0 {
+		c.IntervalSec = DefaultHopInterval
+	}
+	return c
+}
+
 func ValidateHopConfig(c HopConfig) error {
 	if c.Port < 1 || c.Port > 65535 {
 		return fmt.Errorf("invalid main port: %d", c.Port)
@@ -252,37 +263,101 @@ func parseIptablesDNAT(s, family string) []dnatRule {
 	return out
 }
 
+// parseNftDNAT 解析 `nft list ruleset` 输出里的 DNAT 规则。
+// 家族判定不能只看规则行本身：ip6 表的规则行通常不带 ip6 字样
+// （"udp dport 20000-50000 dnat to :49894"），家族在外层的
+// "table ip6 nat {" 头里，必须跟踪表上下文；行内的 ip/ip6 匹配
+// （inet 表）与 "dnat ip6 to" 形式则以行内为准。
+// 目标地址有三种写法都要认：":49894"、"1.2.3.4:49894"、
+// "[::1]:49894"——旧解析只认冒号开头的，后两种整条漏掉，
+// 冲突检测会把别人的 DNAT 当不存在。
 func parseNftDNAT(s string) []dnatRule {
 	var out []dnatRule
+	tableFam := "" // 当前 table 头声明的家族：v4 / v6 / inet / ""
 	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "table ") {
+			f := strings.Fields(trimmed)
+			tableFam = ""
+			if len(f) >= 2 {
+				switch f[1] {
+				case "ip":
+					tableFam = "v4"
+				case "ip6":
+					tableFam = "v6"
+				case "inet":
+					tableFam = "inet"
+				}
+			}
+			continue
+		}
 		if !strings.Contains(line, "dnat") {
 			continue
 		}
-		// e.g. "udp dport 20000-50000 dnat to :49894"
 		f := strings.Fields(line)
 		var dport, dest string
+		fam := tableFam
 		for i, tok := range f {
-			if tok == "dport" && i+1 < len(f) {
-				dport = f[i+1]
-			}
-			if tok == "dnat" {
-				// next tokens: "to", ":port"
-				for j := i; j < len(f); j++ {
-					if strings.HasPrefix(f[j], ":") {
-						dest = strings.TrimPrefix(f[j], ":")
+			switch tok {
+			case "ip":
+				// 行内匹配 "ip daddr ..."（inet 表）：只在 dnat 之前认，
+				// dnat 之后的 ip 由下面 dnat 分支处理。
+				if dest == "" && (fam == "inet" || fam == "") {
+					fam = "v4"
+				}
+			case "ip6":
+				if dest == "" && (fam == "inet" || fam == "") {
+					fam = "v6"
+				}
+			case "dport":
+				if i+1 < len(f) {
+					dport = strings.Trim(f[i+1], "{},")
+					if dport == "" && i+2 < len(f) {
+						// dport { 20000-50000 } 集合写法
+						dport = strings.Trim(f[i+2], "{},")
 					}
+				}
+			case "dnat":
+				// 形式：dnat to DEST / dnat ip to DEST / dnat ip6 to DEST
+				j := i + 1
+				if j < len(f) && (f[j] == "ip" || f[j] == "ip6") {
+					if f[j] == "ip6" {
+						fam = "v6"
+					} else {
+						fam = "v4"
+					}
+					j++
+				}
+				if j < len(f) && f[j] == "to" {
+					j++
+				}
+				if j < len(f) {
+					dest = strings.Trim(f[j], ",;")
 				}
 			}
 		}
 		if dport == "" || dest == "" {
 			continue
 		}
-		p, _ := strconv.Atoi(dest)
-		fam := "v4"
-		if strings.Contains(line, "ip6") {
-			fam = "v6"
+		// dest 取最后一个冒号之后的端口部分，兼容 :port / IPv4:port /
+		// [IPv6]:port；无端口（只改地址）时端口不可知，跳过。
+		idx := strings.LastIndex(dest, ":")
+		if idx < 0 {
+			continue
 		}
-		out = append(out, dnatRule{Family: fam, Range: dport, Dest: p, Raw: strings.TrimSpace(line)})
+		p, err := strconv.Atoi(dest[idx+1:])
+		if err != nil || p <= 0 {
+			continue
+		}
+		if fam == "" || fam == "inet" {
+			// 无表上下文/混合表且行内没声明：按目标地址形态推断。
+			if strings.HasPrefix(dest, "[") {
+				fam = "v6"
+			} else {
+				fam = "v4"
+			}
+		}
+		out = append(out, dnatRule{Family: fam, Range: dport, Dest: p, Raw: trimmed})
 	}
 	return out
 }
@@ -367,7 +442,11 @@ func nftHandle(ctx context.Context, table string, cfg HopConfig) string {
 	for _, line := range strings.Split(listOut, "\n") {
 		if strings.Contains(line, "udp dport "+cfg.RangeString()) && strings.Contains(line, "dnat to :"+strconv.Itoa(cfg.Port)) {
 			if idx := strings.LastIndex(line, "handle "); idx >= 0 {
-				return strings.Fields(strings.TrimSpace(line[idx+len("handle "):]))[0]
+				// "handle " 后可能什么都没有（输出截断/格式变化），
+				// 裸 Fields(...)[0] 会 panic。
+				if fields := strings.Fields(line[idx+len("handle "):]); len(fields) > 0 {
+					return fields[0]
+				}
 			}
 		}
 	}
@@ -401,12 +480,20 @@ func nftRemove(ctx context.Context, table string, cfg HopConfig) (bool, string, 
 
 // --- UFW ---
 
+// ufwHas 精确匹配 ufw status 每行首列的规则规格（如 "20000-50000/udp"
+// 或 "49894/udp"）。子串匹配会误判："443/udp" 是 "1443/udp" 的子串，
+// 别人放行的 1443 会被当成我们的 443 已放行而跳过添加。
 func ufwHas(ctx context.Context, spec string) bool {
 	out, err := runCmd(ctx, "ufw", "status")
 	if err != nil {
 		return false
 	}
-	return strings.Contains(out, spec)
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == spec {
+			return true
+		}
+	}
+	return false
 }
 
 func ufwAllow(ctx context.Context, cfg HopConfig) (string, []string) {
@@ -461,6 +548,7 @@ func persist(ctx context.Context) (string, string) {
 
 // CheckHopStatus checks without changing anything.
 func CheckHopStatus(cfg HopConfig) (*HopStatus, error) {
+	cfg = normalizeHopConfig(cfg)
 	if err := ValidateHopConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -494,6 +582,7 @@ func CheckHopStatus(cfg HopConfig) (*HopStatus, error) {
 
 // HopApply is the ONLY one-click apply in v17.
 func HopApply(cfg HopConfig) (*HopResult, error) {
+	cfg = normalizeHopConfig(cfg)
 	if err := ValidateHopConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -563,6 +652,7 @@ func HopApply(cfg HopConfig) (*HopResult, error) {
 
 // HopRemove removes DNAT + UFW for cfg and deletes its state file.
 func HopRemove(cfg HopConfig) (*HopResult, error) {
+	cfg = normalizeHopConfig(cfg)
 	if err := ValidateHopConfig(cfg); err != nil {
 		return nil, err
 	}

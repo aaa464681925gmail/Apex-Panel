@@ -289,11 +289,11 @@ echo -e "${yellow}您的面板端口号为: ${config_port}${plain}"
 read -p "请设置面板登录访问路径: " config_webBasePath
 echo -e "${yellow}您的面板访问路径为: ${config_webBasePath}${plain}"
 echo -e "${yellow}正在初始化，请稍候...${plain}"
-/usr/local/x-ui/x-ui setting -username ${config_account} -password ${config_password}
+/usr/local/x-ui/x-ui setting -username "${config_account}" -password "${config_password}"
 echo -e "${yellow}用户名和密码设置成功!${plain}"
-/usr/local/x-ui/x-ui setting -port ${config_port}
+/usr/local/x-ui/x-ui setting -port "${config_port}"
 echo -e "${yellow}面板端口号设置成功!${plain}"
-/usr/local/x-ui/x-ui setting -webBasePath ${config_webBasePath}
+/usr/local/x-ui/x-ui setting -webBasePath "${config_webBasePath}"
 echo -e "${yellow}面板登录访问路径设置成功!${plain}"
 echo ""
 else
@@ -305,7 +305,7 @@ if [[ ! -f "/etc/x-ui/x-ui.db" ]]; then
 local usernameTemp=$(head -c 10 /dev/urandom | base64)
 local passwordTemp=$(head -c 10 /dev/urandom | base64)
 local webBasePathTemp=$(gen_random_string 15)
-/usr/local/x-ui/x-ui setting -username ${usernameTemp} -password ${passwordTemp} -webBasePath ${webBasePathTemp}
+/usr/local/x-ui/x-ui setting -username "${usernameTemp}" -password "${passwordTemp}" -webBasePath "${webBasePathTemp}"
 echo ""
 echo -e "${yellow}检测到为全新安装，出于安全考虑将生成随机登录信息:${plain}"
 echo -e "###############################################"
@@ -376,7 +376,7 @@ cd /usr/local/ || exit 1
 # ---- 第一步：先下载，全部校验通过之后才动旧安装 ----
 echo ""
 echo -e "${green}--------->>下载官方 X-Panel ${MOD_VERSION} 基础包...${plain}"
-wget -N --no-check-certificate -O /usr/local/x-ui-linux-amd64.tar.gz ${OFFICIAL_TAR_URL} || {
+wget -N -O /usr/local/x-ui-linux-amd64.tar.gz "${OFFICIAL_TAR_URL}" || {
 echo -e "${red}下载官方基础包失败, 请检查服务器是否可以连接至 GitHub？ ${plain}"
 exit 1
 }
@@ -395,7 +395,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v72 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v76 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
@@ -570,7 +570,14 @@ try:
         else:
             print("client-guard: RoutingService already present")
     else:
-        print("client-guard: xray template not seeded yet (fresh install); RoutingService will be added on the next upgrade run")
+        # Fresh install: panel has not seeded the row and its embedded
+        # default template has no RoutingService, so insert the default
+        # template (mirror of web/service/config.json) with it added.
+        # Keep in sync if that default template changes.
+        cfg = json.loads('{"log": {"access": "./access.log", "dnsLog": true, "error": "./error.log", "loglevel": "debug", "maskAddress": ""}, "api": {"tag": "api", "services": ["HandlerService", "LoggerService", "StatsService", "RoutingService"]}, "inbounds": [{"tag": "api", "listen": "127.0.0.1", "port": 62789, "protocol": "tunnel", "settings": {"address": "127.0.0.1"}}], "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs", "redirect": "", "noises": []}}, {"tag": "blocked", "protocol": "blackhole", "settings": {}}, {"tag": "api", "protocol": "blackhole"}], "policy": {"levels": {"0": {"handshake": 4, "connIdle": 300, "uplinkOnly": 0, "downlinkOnly": 0, "statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true}}, "system": {"statsInboundDownlink": true, "statsInboundUplink": true, "statsOutboundDownlink": true, "statsOutboundUplink": true}}, "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}, {"type": "field", "outboundTag": "blocked", "ip": ["geoip:private"]}, {"type": "field", "outboundTag": "blocked", "protocol": ["bittorrent"]}]}, "stats": {}, "metrics": {"tag": "metrics_out", "listen": "127.0.0.1:11111"}}')
+        db.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (json.dumps(cfg),))
+        db.commit()
+        print("client-guard: RoutingService template seeded (fresh install)")
     db.close()
 except Exception as e:
     print("client-guard: template patch skipped:", e)

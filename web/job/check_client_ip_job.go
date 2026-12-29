@@ -55,6 +55,20 @@ type CheckDeviceLimitJob struct {
 
 	// triggerLock: 保护上述 Map 的读写安全
 	triggerLock sync.Mutex
+
+	// checkMu: 串行化 checkAllClientsLimit 本身。封禁/解封含 5 秒
+	// sleep 与多次 API 重试，不能再靠 clientStatusLock 全程持锁来
+	// 串行（那会堵住所有读 ClientStatus/ActiveClientIPs 的路径），
+	// 改由本锁串行、共享 map 只在快照与状态写入时短暂持锁。
+	checkMu sync.Mutex
+}
+
+// deviceLimitInfo 某入站的设备限制判定信息（限额/标签/协议/入站 id）。
+type deviceLimitInfo struct {
+	Limit     int
+	Tag       string
+	Protocol  model.Protocol
+	InboundId int
 }
 
 // RandomUUID 中文注释: 新增一个辅助函数，用于生成一个随机的 UUID
@@ -133,21 +147,35 @@ func (j *CheckDeviceLimitJob) parseAccessLog() {
 	}
 	defer file.Close()
 
+	// 截断检测必须在 Seek 之前：日志被小时清理截断后文件比上次位置
+	// 小，旧代码先 Seek 到旧位置（越过文件尾）再扫，扫不到任何行，
+	// 末尾才发现变小把位置归零——截断后新写入的整段日志被整轮跳过，
+	// 且位置归零后下轮重读还会把旧行当新活跃。先 Stat 比大小，
+	// 变小即从头读。
+	if st, err := file.Stat(); err == nil && st.Size() < j.lastPosition {
+		j.lastPosition = 0
+	}
 	// 中文注释: 移动到上次读取结束的位置，实现增量读取
-	file.Seek(j.lastPosition, 0)
-
-	scanner := bufio.NewScanner(file)
+	if _, err := file.Seek(j.lastPosition, io.SeekStart); err != nil {
+		return
+	}
 
 	// 中文注释: 使用正则表达式从日志行中提取 email 和 IP
-	emailRegex := regexp.MustCompile(`email: ([^ ]+)`)
+	emailRegex := regexp.MustCompile(`email: ([^\s]+)`)
 	ipRegex := regexp.MustCompile(`from (?:tcp:|udp:)?\[?([0-9a-fA-F\.:]+)\]?:\d+ accepted`)
 
-	activeClientsLock.Lock()
-	defer activeClientsLock.Unlock()
-
-	now := time.Now()
-	for scanner.Scan() {
-		line := scanner.Text()
+	// 先在锁外把新行解析完（只消费以 \n 结尾的完整行，半行留到下轮；
+	// 位置按实际消费字节推进，不用 Seek(END) 跳过扫描期间追加的行），
+	// 再持锁一次性写入，避免读文件期间堵住 cleanup/check。
+	type sighting struct{ email, ip string }
+	var sightings []sighting
+	reader := bufio.NewReaderSize(file, 64*1024)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			break
+		}
+		j.lastPosition += int64(len(line))
 
 		emailMatch := emailRegex.FindStringSubmatch(line)
 		ipMatch := ipRegex.FindStringSubmatch(line)
@@ -163,36 +191,55 @@ func (j *CheckDeviceLimitJob) parseAccessLog() {
 			if ip == "127.0.0.1" || ip == "::1" {
 				continue
 			}
-
-			if _, ok := ActiveClientIPs[email]; !ok {
-				ActiveClientIPs[email] = make(map[string]time.Time)
-			}
-			ActiveClientIPs[email][ip] = now
+			sightings = append(sightings, sighting{email, ip})
 		}
 	}
 
-	currentPosition, err := file.Seek(0, os.SEEK_END)
-	if err == nil {
-		if currentPosition < j.lastPosition {
-			j.lastPosition = 0
-		} else {
-			j.lastPosition = currentPosition
+	activeClientsLock.Lock()
+	defer activeClientsLock.Unlock()
+
+	now := time.Now()
+	for _, s := range sightings {
+		if _, ok := ActiveClientIPs[s.email]; !ok {
+			ActiveClientIPs[s.email] = make(map[string]time.Time)
 		}
+		ActiveClientIPs[s.email][s.ip] = now
 	}
 }
 
 // checkAllClientsLimit 中文注释: 核心功能，检查所有用户，对超限的执行封禁，对恢复的执行解封
+// 锁纪律：先在共享锁内做快照判定（观察期、待封/待解名单），释放
+// activeClientsLock/clientStatusLock 后再执行 ban/unban——它们含
+// 5 秒 sleep 与 API 重试，旧代码全程持两把锁执行，期间
+// parseAccessLog/cleanupExpiredIPs 全被堵死。checkMu 串行化本函数
+// 本身，防止两轮判定对同一用户重复封/解；ban/unban 写 ClientStatus
+// 时各自短暂持 clientStatusLock。
 func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
+	j.checkMu.Lock()
+	defer j.checkMu.Unlock()
+
 	db := database.GetDB()
 	var inbounds []*model.Inbound
 	// 中文注释: 这里仅查询启用了设备限制(device_limit > 0)并且自身是开启状态的入站规则
 	db.Where("device_limit > 0 AND enable = ?", true).Find(&inbounds)
 
+	// 即使当前没有启用设备限制的入站，也不能直接返回：已封禁用户
+	// 可能正等着解封（入站刚关掉设备限制），第二步仍须跑；但没人
+	// 被封时整轮无事可做，直接返回省掉 API 初始化。
 	if len(inbounds) == 0 {
-		return
+		clientStatusLock.RLock()
+		anyBanned := false
+		for _, banned := range ClientStatus {
+			if banned {
+				anyBanned = true
+				break
+			}
+		}
+		clientStatusLock.RUnlock()
+		if !anyBanned {
+			return
+		}
 	}
-
-	// 中文注释: 获取 API 端口。如果端口为0 (说明Xray未完全启动或有问题)，则直接返回
 	apiPort := j.xrayService.GetApiPort()
 	if apiPort == 0 {
 		return
@@ -201,26 +248,25 @@ func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
 	j.xrayApi.Init(apiPort)
 	defer j.xrayApi.Close()
 
-	// 中文注释: 优化 - 在一次循环中同时获取 tag 和 protocol
-	inboundInfoMap := make(map[int]struct {
-		Limit     int
-		Tag       string
-		Protocol  model.Protocol
-		InboundId int
-	})
+	inboundInfoMap := make(map[int]deviceLimitInfo, len(inbounds))
 	for _, inbound := range inbounds {
-		inboundInfoMap[inbound.Id] = struct {
-			Limit     int
-			Tag       string
-			Protocol  model.Protocol
-			InboundId int
-		}{Limit: inbound.DeviceLimit, Tag: inbound.Tag, Protocol: inbound.Protocol, InboundId: inbound.Id}
+		inboundInfoMap[inbound.Id] = deviceLimitInfo{Limit: inbound.DeviceLimit, Tag: inbound.Tag, Protocol: inbound.Protocol, InboundId: inbound.Id}
 	}
 
+	type limitAction struct {
+		ban   bool
+		email string
+		count int
+		info  deviceLimitInfo
+		// resolveInbound: 第二步里入站不在启用限制名单中，执行阶段
+		// 再按 id 加载入站取 Tag/Protocol（不在锁内查库）。
+		resolveInbound int
+	}
+	var actions []limitAction
+
+	// ---- 快照判定阶段（持锁，无 sleep、无 API 调用）----
 	activeClientsLock.RLock()
 	clientStatusLock.Lock()
-	defer activeClientsLock.RUnlock()
-	defer clientStatusLock.Unlock()
 
 	// 第一步: 处理当前在线的用户。ActiveClientIPs 的键为带后缀的完整邮箱
 	// （email#inboundId），同一原邮箱在不同入站各算各的 IP 数、各取各
@@ -241,45 +287,29 @@ func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
 		isBanned := ClientStatus[suffixedEmail]
 		activeIPCount := len(ips)
 
-		// =====================================================================
-		// 设备限制的“观察期”逻辑 (完美解决切换网络误封问题)
-		// =====================================================================
-
-		// 场景 A：用户设备数超限，且当前未被封禁
+		// 场景 A：用户设备数超限，且当前未被封禁（3 分钟观察期）
 		if activeIPCount > info.Limit && !isBanned {
 			j.triggerLock.Lock()
 			startTime, exists := j.violationStartTime[suffixedEmail]
-
-			if !exists {
-				// 如果是第一次发现超限，不要急着封！记录当前时间，开始“观察”
+			switch {
+			case !exists:
+				// 第一次发现超限：记录时间进入观察期，暂不封禁
+				// （给切换网络造成的双 IP 留恢复时间）。
 				j.violationStartTime[suffixedEmail] = time.Now()
 				logger.Infof("〔观察期〕检测到用户 %s 设备超限 (%d > %d)，进入3分钟观察期，暂不封禁...", suffixedEmail, activeIPCount, info.Limit)
-				j.triggerLock.Unlock()
-				continue // 跳过本次循环，给用户一点时间（例如切换网络造成的双IP）
+			case time.Since(startTime) < 3*time.Minute:
+				// 还在观察期内，暂不封禁。
+			default:
+				// 观察期结束仍超限 -> 确认封禁；先清除观察记录。
+				delete(j.violationStartTime, suffixedEmail)
+				actions = append(actions, limitAction{ban: true, email: suffixedEmail, count: activeIPCount, info: info})
 			}
-
-			// 如果已经处于观察期，计算已持续了多久
-			// 【核心设置】：这里设置为 3 分钟 (180秒)。
-			if time.Since(startTime) < 3*time.Minute {
-				j.triggerLock.Unlock()
-				// 还在观察期内，暂不封禁
-				continue
-			}
-
-			// 观察期结束，超限状态依然存在 -> 确认封禁！
-			// 封禁前先清除观察记录，以便下次使用
-			delete(j.violationStartTime, suffixedEmail)
 			j.triggerLock.Unlock()
-
-			// 执行原有的封禁逻辑
-			if err := j.banUser(suffixedEmail, activeIPCount, &info); err != nil {
-				logger.Errorf("〔设备限制〕封禁用户 %s 失败: %v", suffixedEmail, err)
-			}
+			continue
 		}
 
 		// 场景 B：用户恢复正常 (IP数 <= 限制)，或者已被封禁但现在设备数合规
 		if activeIPCount <= info.Limit {
-			// 如果该用户之前在“观察名单”里，现在正常了，直接移除名单，皆大欢喜
 			j.triggerLock.Lock()
 			if _, exists := j.violationStartTime[suffixedEmail]; exists {
 				delete(j.violationStartTime, suffixedEmail)
@@ -287,11 +317,8 @@ func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
 			}
 			j.triggerLock.Unlock()
 
-			// 如果用户处于被封禁状态，执行解封
 			if isBanned {
-				if err := j.unbanUser(suffixedEmail, activeIPCount, &info); err != nil {
-					logger.Errorf("〔设备限制〕解封用户 %s 失败: %v", suffixedEmail, err)
-				}
+				actions = append(actions, limitAction{email: suffixedEmail, count: activeIPCount, info: info})
 			}
 		}
 	}
@@ -303,34 +330,44 @@ func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
 		if !isBanned {
 			continue
 		}
-		if _, online := ActiveClientIPs[suffixedEmail]; !online {
-			_, inboundId, ok := xray.SplitXrayEmail(suffixedEmail)
-			if !ok {
-				logger.Warningf("〔设备限制〕无法解析已封禁键 %s 的入站后缀，跳过解封", suffixedEmail)
+		if _, online := ActiveClientIPs[suffixedEmail]; online {
+			continue
+		}
+		_, inboundId, ok := xray.SplitXrayEmail(suffixedEmail)
+		if !ok {
+			logger.Warningf("〔设备限制〕无法解析已封禁键 %s 的入站后缀，跳过解封", suffixedEmail)
+			continue
+		}
+		if info, ok := inboundInfoMap[inboundId]; ok {
+			actions = append(actions, limitAction{email: suffixedEmail, count: 0, info: info})
+		} else {
+			// 入站已关设备限制或被删：仍须解封，否则用户永久被封；
+			// 执行阶段按 id 加载入站。
+			actions = append(actions, limitAction{email: suffixedEmail, count: 0, resolveInbound: inboundId})
+		}
+	}
+
+	clientStatusLock.Unlock()
+	activeClientsLock.RUnlock()
+
+	// ---- 执行阶段（不持共享锁，sleep/API 重试不堵其他路径）----
+	for _, act := range actions {
+		info := act.info
+		if act.resolveInbound > 0 {
+			inbound, err := j.inboundService.GetInbound(act.resolveInbound)
+			if err != nil || inbound == nil {
+				logger.Warningf("已封禁用户 %s 的入站 %d 已不存在，跳过解封", act.email, act.resolveInbound)
 				continue
 			}
-			info, ok := inboundInfoMap[inboundId]
-			if !ok {
-				// 入站已关设备限制或被删：仍须解封，否则用户永久被封。
-				// 按 id 直接加载入站取 Tag/Protocol（限额置 0，仅用于解封）。
-				inbound, err := j.inboundService.GetInbound(inboundId)
-				if err != nil || inbound == nil {
-					logger.Warningf("已封禁用户 %s 的入站 %d 已不存在，跳过解封", suffixedEmail, inboundId)
-					continue
-				}
-				info = struct {
-					Limit     int
-					Tag       string
-					Protocol  model.Protocol
-					InboundId int
-				}{Limit: 0, Tag: inbound.Tag, Protocol: inbound.Protocol, InboundId: inbound.Id}
+			info = deviceLimitInfo{Limit: 0, Tag: inbound.Tag, Protocol: inbound.Protocol, InboundId: inbound.Id}
+			logger.Infof("已封禁用户 %s 已完全下线，执行解封操作。", act.email)
+		}
+		if act.ban {
+			if err := j.banUser(act.email, act.count, &info); err != nil {
+				logger.Errorf("〔设备限制〕封禁用户 %s 失败: %v", act.email, err)
 			}
-			logger.Infof("已封禁用户 %s 已完全下线，执行解封操作。", suffixedEmail)
-
-			// 调用解封函数，这种情况下：活跃IP数为0，我们直接传入0用于记录日志
-			if err := j.unbanUser(suffixedEmail, 0, &info); err != nil {
-				logger.Errorf("〔设备限制〕解封用户 %s 失败: %v", suffixedEmail, err)
-			}
+		} else if err := j.unbanUser(act.email, act.count, &info); err != nil {
+			logger.Errorf("〔设备限制〕解封用户 %s 失败: %v", act.email, err)
 		}
 	}
 }
@@ -339,12 +376,7 @@ func (j *CheckDeviceLimitJob) checkAllClientsLimit() {
 // suffixedEmail 为带后缀的完整邮箱（email#inboundId）；库与 xray 交互
 // 一律用剥后缀后的原邮箱 + info.InboundId。返回 error：重试仍失败时
 // 调用方记错，且 ClientStatus 不置已封禁（不静默成功）。
-func (j *CheckDeviceLimitJob) banUser(suffixedEmail string, activeIPCount int, info *struct {
-	Limit     int
-	Tag       string
-	Protocol  model.Protocol
-	InboundId int
-}) error {
+func (j *CheckDeviceLimitJob) banUser(suffixedEmail string, activeIPCount int, info *deviceLimitInfo) error {
 	// =================================================================
 	// 这一行代码是整个解封逻辑的灵魂！
 	// GetClientByEmailAndInbound 函数会去查询您的数据库 (x-ui.db)，
@@ -425,19 +457,16 @@ func (j *CheckDeviceLimitJob) banUser(suffixedEmail string, activeIPCount int, i
 		return err
 	}
 	// 中文注释: 封禁成功后，在内存中标记该用户为“已封禁”状态。
+	clientStatusLock.Lock()
 	ClientStatus[suffixedEmail] = true
+	clientStatusLock.Unlock()
 	return nil
 }
 
 // unbanUser 中文注释: 封装的解封用户函数；IP数量已恢复正常，但用户处于封禁状态 -> 执行解封 (恢复原始 UUID)
 // suffixedEmail 为带后缀的完整邮箱（email#inboundId）。返回 error：
 // 重试仍失败时调用方记错，且 ClientStatus 保持已封禁（下个周期重试解封）。
-func (j *CheckDeviceLimitJob) unbanUser(suffixedEmail string, activeIPCount int, info *struct {
-	Limit     int
-	Tag       string
-	Protocol  model.Protocol
-	InboundId int
-}) error {
+func (j *CheckDeviceLimitJob) unbanUser(suffixedEmail string, activeIPCount int, info *deviceLimitInfo) error {
 	// v60-scoped: 按 (email, info.InboundId) 精确查；只按 email 取最近
 	// 上线行会在同名多入站时取到另一个入站的 UUID，解封后恢复错用户。
 	baseEmail, _, ok := xray.SplitXrayEmail(suffixedEmail)
@@ -445,7 +474,7 @@ func (j *CheckDeviceLimitJob) unbanUser(suffixedEmail string, activeIPCount int,
 		// 无后缀的旧键：退回原样当原邮箱用（info.InboundId 仍为准）。
 		baseEmail = suffixedEmail
 	}
-	_, client, err := j.inboundService.GetClientByEmailAndInbound(baseEmail, info.InboundId)
+	traffic, client, err := j.inboundService.GetClientByEmailAndInbound(baseEmail, info.InboundId)
 	if err != nil || client == nil {
 		return fmt.Errorf("查找客户端 %s（入站 %d）失败: %w", baseEmail, info.InboundId, err)
 	}
@@ -455,6 +484,26 @@ func (j *CheckDeviceLimitJob) unbanUser(suffixedEmail string, activeIPCount int,
 	// 方案3：xray 里的用户邮箱带入站后缀，删用户须用带后缀的邮箱。
 	xrayEmail := xray.XrayEmail(info.InboundId, baseEmail)
 	j.removeUserConfirmed(info.Tag, xrayEmail)
+
+	// 已禁用/已到期的客户端只删临时封禁用户、绝不把原用户加回 xray：
+	// 封禁期间被管理员禁用、或到期被 disableInvalidClients 禁用的，
+	// 旧代码解封时会原样复活，绕过禁用。settings 客户端与
+	// client_traffics 行任一侧显示禁用/到期都算（两侧同步可能有窗口；
+	// 超量断网的客户端行 Enable 已被置 false，一并覆盖；超量限速
+	// 不断网的 Enable 仍为 true，照常恢复由 guard 限速）。
+	// expiryTime<0 是“首次连接后计时”的未激活状态，不算到期。
+	nowMs := time.Now().Unix() * 1000
+	disabled := !client.Enable || (client.ExpiryTime > 0 && client.ExpiryTime <= nowMs)
+	if traffic != nil && (!traffic.Enable || (traffic.ExpiryTime > 0 && traffic.ExpiryTime <= nowMs)) {
+		disabled = true
+	}
+	if disabled {
+		logger.Infof("〔设备限制〕用户 %s 已禁用/到期，解封只清除临时用户，不恢复原用户。", suffixedEmail)
+		clientStatusLock.Lock()
+		delete(ClientStatus, suffixedEmail)
+		clientStatusLock.Unlock()
+		return nil
+	}
 
 	// =================================================================
 	// 中文注释: 同样增加 5000 毫秒延时，确保解封操作的稳定性
@@ -473,7 +522,9 @@ func (j *CheckDeviceLimitJob) unbanUser(suffixedEmail string, activeIPCount int,
 		return err
 	}
 	// 中文注释: 解封成功后，从内存中移除该用户的“已封禁”状态标记。
+	clientStatusLock.Lock()
 	delete(ClientStatus, suffixedEmail)
+	clientStatusLock.Unlock()
 	return nil
 }
 
@@ -595,23 +646,40 @@ func (j *CheckClientIpJob) Run() {
 }
 
 func (j *CheckClientIpJob) clearAccessLog() {
+	// 每一步失败都必须 return：旧代码只 checkError 记日志就继续，
+	// OpenFile/Open 失败时 logAccessP/file 为 nil，defer Close 与
+	// io.Copy 直接 nil panic，整个任务崩掉。
 	logAccessP, err := os.OpenFile(xray.GetAccessPersistentLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	j.checkError(err)
+	if err != nil {
+		j.checkError(err)
+		return
+	}
 	defer logAccessP.Close()
 
 	accessLogPath, err := xray.GetAccessLogPath()
-	j.checkError(err)
+	if err != nil || accessLogPath == "none" || accessLogPath == "" {
+		j.checkError(err)
+		return
+	}
 
 	file, err := os.Open(accessLogPath)
-	j.checkError(err)
+	if err != nil {
+		j.checkError(err)
+		return
+	}
 	defer file.Close()
 
-	_, err = io.Copy(logAccessP, file)
-	j.checkError(err)
+	if _, err := io.Copy(logAccessP, file); err != nil {
+		// 拷贝不完整时绝不能截断源日志，否则未拷走的部分直接丢失。
+		j.checkError(err)
+		return
+	}
 
-	err = os.Truncate(accessLogPath, 0)
-	j.checkError(err)
-
+	if err := os.Truncate(accessLogPath, 0); err != nil {
+		j.checkError(err)
+		// 已完整拷入持久日志；截断失败也推进 lastClear，避免每轮
+		// 重复拷贝整份日志把持久文件撑爆，下个小时再试截断。
+	}
 	j.lastClear = time.Now().Unix()
 }
 
@@ -649,13 +717,25 @@ func (j *CheckClientIpJob) processLogFile() bool {
 	ipRegex := regexp.MustCompile(`from (?:tcp:|udp:)?\[?([0-9a-fA-F\.:]+)\]?:\d+ accepted`)
 	emailRegex := regexp.MustCompile(`email: (.+)$`)
 
-	accessLogPath, _ := xray.GetAccessLogPath()
-	file, _ := os.Open(accessLogPath)
+	accessLogPath, err := xray.GetAccessLogPath()
+	if err != nil || accessLogPath == "none" || accessLogPath == "" {
+		return false
+	}
+	file, err := os.Open(accessLogPath)
+	if err != nil {
+		// 旧代码忽略错误直接 defer file.Close()，Open 失败时
+		// file 为 nil 直接 panic。
+		logger.Warning("[LimitIP] open access log failed:", err)
+		return false
+	}
 	defer file.Close()
 
 	inboundClientIps := make(map[string]map[string]struct{}, 100)
 
 	scanner := bufio.NewScanner(file)
+	// 单行可能很长，放大 buffer；默认 64K 上限会让 scanner 在长行处
+	// 直接报错停扫，后面的行全漏。
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 
@@ -682,6 +762,9 @@ func (j *CheckClientIpJob) processLogFile() bool {
 			inboundClientIps[email] = make(map[string]struct{})
 		}
 		inboundClientIps[email][ip] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		logger.Warning("[LimitIP] scan access log failed:", err)
 	}
 
 	shouldCleanLog := false
@@ -836,8 +919,10 @@ func (j *CheckClientIpJob) checkIpLimitAndLog(clientEmail string, ips []string) 
 		return false
 	}
 	defer logIpFile.Close()
-	log.SetOutput(logIpFile)
-	log.SetFlags(log.LstdFlags)
+	// 用本地 logger 写 IP 限流日志，绝不能 log.SetOutput 改全局
+	// 标准库 logger：那会把进程里所有 log.Printf 永久重定向到这个
+	// 随后就被 Close 的文件，后续日志全丢/写已关文件。
+	ipLogger := log.New(logIpFile, "", log.LstdFlags)
 
 	for _, client := range clients {
 		if client.Email == baseEmail {
@@ -849,7 +934,7 @@ func (j *CheckClientIpJob) checkIpLimitAndLog(clientEmail string, ips []string) 
 				if limitIp < len(ips) {
 					j.disAllowedIps = append(j.disAllowedIps, ips[limitIp:]...)
 					for i := limitIp; i < len(ips); i++ {
-						log.Printf("[LIMIT_IP] Email = %s || SRC = %s", clientEmail, ips[i])
+						ipLogger.Printf("[LIMIT_IP] Email = %s || SRC = %s", clientEmail, ips[i])
 					}
 				}
 			}

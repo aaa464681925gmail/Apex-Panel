@@ -142,7 +142,7 @@
                                     </a-col>
                                 </a-row>
 
-                                <a-table :columns="columns" :data-source="rules" :row-key="record => record.ID" :pagination="pagination" @change="handleTableChange" :scroll="isMobile ? { x: 'max-content' } : {}" style="margin-top: 20px">
+                                <a-table :columns="columns" :data-source="rules" :row-key="record => (record.managed && record.ID) ? 'id-' + record.ID : 'listen-' + (record.listen || (record.listenIp + ':' + record.listenPort))" :pagination="pagination" @change="handleTableChange" :scroll="isMobile ? { x: 'max-content' } : {}" style="margin-top: 20px">
                                     <template slot="source" slot-scope="text, record">
                                         <a-tag v-if="record.managed" color="green">托管</a-tag>
                                         <a-tag v-else color="orange">未托管</a-tag>
