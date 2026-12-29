@@ -329,8 +329,8 @@ echo ""
 }
 
 ssh_forwarding() {
-v4=$(curl -s4m8 http://ip.sb -k)
-v6=$(curl -s6m8 http://ip.sb -k)
+v4=$(curl -s4m8 https://ip.sb)
+v6=$(curl -s6m8 https://ip.sb)
 local existing_webBasePath=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'webBasePath（访问路径）:.+' | awk '{print $2}')
 local existing_port=$(/usr/local/x-ui/x-ui setting -show true | grep -Eo 'port（端口号）:.+' | awk '{print $2}')
 local existing_cert=$(/usr/local/x-ui/x-ui setting -getCert true | grep -Eo 'cert:.+' | awk '{print $2}')

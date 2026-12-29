@@ -12,7 +12,7 @@
             <template #title>{{ i18n "pages.settings.telegramToken"}}</template>
             <template #description>{{ i18n "pages.settings.telegramTokenDesc"}}</template>
             <template #control>
-                <a-input type="text" v-model="allSetting.tgBotToken"></a-input>
+                <a-input-password v-model="allSetting.tgBotToken"></a-input-password>
             </template>
         </a-setting-list-item>
         <a-setting-list-item paddings="small">

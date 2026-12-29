@@ -326,9 +326,12 @@ func (s *Server) startTask() {
 	// 面板重启后定时器随服务重建，错过的日期在启动时补跑一次。
 	// v57-monthly: 每月 1 号 00:00 自动重置挂在同一个北京时间 cron 上；
 	// 两个任务开关、范围完全独立。
-	if shanghai, err := time.LoadLocation("Asia/Shanghai"); err != nil {
-		logger.Warning("daily auto-reset disabled: cannot load Asia/Shanghai location:", err)
-	} else {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		logger.Warning("Asia/Shanghai tzdata unavailable, falling back to fixed UTC+08:00:", err)
+		shanghai = time.FixedZone("CST", 8*60*60)
+	}
+	if true {
 		s.dailyResetCron = cron.New(cron.WithLocation(shanghai), cron.WithSeconds())
 		if _, err := s.dailyResetCron.AddJob("0 0 0 * * *", job.NewDailyResetTrafficJob()); err != nil {
 			logger.Warning("daily auto-reset schedule failed:", err)

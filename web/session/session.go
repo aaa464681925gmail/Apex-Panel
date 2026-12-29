@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/gob"
+	"net/http"
 
 	"x-ui/database/model"
 
@@ -28,10 +29,13 @@ func SetLoginUser(c *gin.Context, user *model.User) {
 
 func SetMaxAge(c *gin.Context, maxAge int) {
 	s := sessions.Default(c)
+	isHTTPS := c.Request != nil && (c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https")
 	s.Options(sessions.Options{
 		Path:     defaultPath,
 		MaxAge:   maxAge,
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS,
 	})
 }
 

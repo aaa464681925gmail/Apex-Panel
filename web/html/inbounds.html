@@ -1833,8 +1833,8 @@ async openPort(port) {
                     clonedSettingsStr = Inbound.Settings.getSettings(baseInbound.protocol).toString();
                 }
                 const data = {
-                    up: dbInbound.up,
-                    down: dbInbound.down,
+                    up: 0,
+                    down: 0,
                     total: dbInbound.total,
                     remark: dbInbound.remark + " - Cloned",
                     enable: dbInbound.enable,
