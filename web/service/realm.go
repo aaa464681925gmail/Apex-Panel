@@ -227,7 +227,7 @@ func (s *RealmService) GetRule(id int) (*model.RealmRule, error) {
 
 // AddRule 新增一条转发规则，保存后重载 realm 配置
 func (s *RealmService) AddRule(rule *model.RealmRule) error {
-	rule.Enable = true
+	// keep caller enable
 	if err := validateRealmRule(rule, 0); err != nil {
 		return err
 	}
@@ -286,7 +286,7 @@ func (s *RealmService) DeleteRule(id int) error {
 // 后旧端点残留造成重复转发。
 func (s *RealmService) AdoptRule(oldListen string, rule *model.RealmRule) error {
 	rule.ID = 0
-	rule.Enable = true
+	// keep caller enable
 	if err := validateRealmRule(rule, 0); err != nil {
 		return err
 	}
