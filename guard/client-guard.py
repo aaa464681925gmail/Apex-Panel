@@ -1514,9 +1514,9 @@ def cycle(st):
             continue
         if c["expiryTime"] and c["expiryTime"] < now_ms:
             continue
-        if (not c["quotaThrottle"] and c["totalGB"] > 0
+        if (not c.get("quotaThrottle", True) and c.get("totalGB", 0) > 0
                 and trow is not None
-                and (trow[0] + trow[1]) >= c["totalGB"]):
+                and (trow[0] + trow[1]) >= c.get("totalGB", 0)):
             continue  # over total, throttle off: panel owns the disable
         by_tag.setdefault(itag_of(c), []).append(live)
     missing = st.setdefault("reconcileMissing", {})
