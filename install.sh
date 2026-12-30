@@ -146,13 +146,13 @@ plain='\033[0m'
 
 MOD_VERSION="v26.4.25"
 OFFICIAL_TAR_URL="https://github.com/xeefei/x-panel/releases/download/${MOD_VERSION}/x-ui-linux-amd64.tar.gz"
-MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v85/x-ui-binary"
-MOD_BIN_SHA256="58f9f2b2d50965902eca8aae0ffa238cafc3a58be133a8745d37f6624ede3696"
+MOD_BIN_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v86/x-ui-binary"
+MOD_BIN_SHA256="ad56081636ce05680e5a367073933da25dc35d60b6208dab17034a9833d69578"
 XUI_SH_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/x-ui.sh"
 TCPFIT_URL="https://raw.githubusercontent.com/aaa464681925gmail/Apex-Panel/main/tcpfit.sh"
 TCPFIT_SHA256="8331cc40950229a3280ce32406330a85b1a3d21ba398a4db3dc7e25c39783741"
-GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v85/guard-bundle.tar.gz"
-GUARD_SHA256="3dbdc980ef7b0a9a4e89d58a72712d6c7fe40cff47d45750e95c176ef2a2ef96"
+GUARD_URL="https://github.com/aaa464681925gmail/Apex-Panel/releases/download/v86/guard-bundle.tar.gz"
+GUARD_SHA256="7893205ded4a3c6326050d9965e5eddb2ce314fcd4ad25818e77bb41d83bc653"
 
 # ----------------------------------------------------------
 # 检查操作系统与架构（amd64 专属）
@@ -395,7 +395,7 @@ echo -e "${red}改版二进制为空，退出安装，旧面板未动。${plain}
 exit 1
 fi
 if [[ "$(sha256sum /tmp/x-ui.modified | awk '{print $1}')" != "${MOD_BIN_SHA256}" ]]; then
-echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v85 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
+echo -e "${red}改版二进制 SHA256 校验不通过（下载到的不是 v86 的正式构建，可能 CDN 缓存未刷新），退出安装，旧面板未动。稍后再试。${plain}"
 exit 1
 fi
 if [[ $(grep -a -c "一键新建节点" /tmp/x-ui.modified) -ne 1 ]]; then
