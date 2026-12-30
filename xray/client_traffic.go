@@ -35,5 +35,12 @@ type ClientTraffic struct {
 	// client_traffics row so client/inbound edits never wipe it.
 	// MonthlyResetLastDate stores "2006-01" (the last month reset).
 	MonthlyReset         bool   `json:"monthlyReset" form:"monthlyReset" gorm:"default:0"`
+	// apex86: set when the user toggles the client OFF in the panel
+	// (UpdateClientStat). Daily/monthly/all resets and expiry renewal
+	// must never re-enable a manually disabled client; only the panel
+	// toggle (or an explicit single-client traffic reset) clears it.
+	// Auto-disable (over quota / expired) leaves it 0 so resets can
+	// restore those clients as before.
+	ManualDisabled bool `json:"manualDisabled" form:"manualDisabled" gorm:"default:0"`
 	MonthlyResetLastDate string `json:"monthlyResetLastDate" form:"monthlyResetLastDate" gorm:"column:monthly_reset_last_date"`
 }

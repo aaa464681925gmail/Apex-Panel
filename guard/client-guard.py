@@ -927,6 +927,16 @@ def read_clients():
         for iid, em, up, down, ten in con.execute(
                 "SELECT inbound_id, email, up, down, enable FROM client_traffics"):
             traffics["%s|%s" % (iid, em)] = (int(up or 0), int(down or 0), int(ten or 0))
+        # apex86: manual-disable marker (panel toggle off). Absent on
+        # pre-apex86 DBs; restores then fall back to settings enable.
+        try:
+            for iid, em, md in con.execute(
+                    "SELECT inbound_id, email, manual_disabled FROM client_traffics"):
+                k = "%s|%s" % (iid, em)
+                if k in clients:
+                    clients[k]["manualDisabled"] = bool(md)
+        except Exception:
+            pass
         return clients, traffics
     finally:
         con.close()
@@ -1054,19 +1064,23 @@ def cycle(st):
             if key in st["guardDisabled"]:
                 rec = st["guardDisabled"].pop(key)
                 c = clients[key]
-                try:
-                    set_traffic_enable(c["inbound"], c["email"], True,
-                                       sync_settings=True)
+                if c.get("manualDisabled") or not c["enable"]:
+                    log("traffic reset: daily-disable record dropped for %s, "
+                        "client manually disabled, not restored" % key)
+                else:
                     try:
-                        if not api_user_present(rec["tag"],
-                                                live_email(c["email"], c["inbound"])):
-                            api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
-                    except Exception:
-                        run(["systemctl", "restart", "x-ui"])
-                    log("traffic reset detected: daily-disable lifted for %s" % key)
-                except Exception as e:
-                    st["guardDisabled"][key] = rec  # retry next cycle
-                    log("reset-restore failed for %s: %r" % (key, e))
+                        set_traffic_enable(c["inbound"], c["email"], True,
+                                           sync_settings=True)
+                        try:
+                            if not api_user_present(rec["tag"],
+                                                    live_email(c["email"], c["inbound"])):
+                                api_add_user(rec["tag"], live_email(c["email"], c["inbound"]))
+                        except Exception:
+                            run(["systemctl", "restart", "x-ui"])
+                        log("traffic reset detected: daily-disable lifted for %s" % key)
+                    except Exception as e:
+                        st["guardDisabled"][key] = rec  # retry next cycle
+                        log("reset-restore failed for %s: %r" % (key, e))
             else:
                 log("traffic reset detected: daily total cleared for %s" % key)
         else:
@@ -1134,6 +1148,9 @@ def cycle(st):
                               and (trow[0] + trow[1]) >= c["totalGB"])
             if (not quota_active(c)) and over_total:
                 continue  # still over the total cap; the panel keeps it disabled
+            if c.get("manualDisabled"):
+                log("daily-disable not restored for %s: manually disabled" % key)
+                continue
             if not c["enable"] and not (quota_active(c) and over_total):
                 # Settings flag off without the panel auto-disable
                 # signature (over total while quotaThrottle was off,
@@ -1180,7 +1197,7 @@ def cycle(st):
             # while quotaThrottle was off); that signature is not a
             # manual disable -- a manual toggle-off of an over-total
             # client whose toggle already showed OFF is not a thing.
-            if quota_active(c) and trow[2] == 0 and (c["enable"] or over_total):
+            if quota_active(c) and trow[2] == 0 and not c.get("manualDisabled") and (c["enable"] or over_total):
                 rec = st["guardDisabled"].pop(key)
                 try:
                     set_traffic_enable(c["inbound"], c["email"], True,

@@ -1617,7 +1617,7 @@ func (s *InboundService) autoRenewClients(tx *gorm.DB) (bool, int64, error) {
 					}{traffic.InboundId, traffic.Up, traffic.Down})
 					traffics[traffic_index].Down = 0
 					traffics[traffic_index].Up = 0
-					if !traffic.Enable {
+					if !traffic.Enable && !traffic.ManualDisabled {
 						traffics[traffic_index].Enable = true
 						c["enable"] = true // apex71: keep settings toggle in sync
 						clientsToAdd = append(clientsToAdd,
@@ -2010,7 +2010,8 @@ func (s *InboundService) AddClientStat(tx *gorm.DB, inboundId int, client *model
 	clientTraffic.Email = client.Email
 	clientTraffic.Total = client.TotalGB
 	clientTraffic.ExpiryTime = client.ExpiryTime
-	clientTraffic.Enable = true
+	clientTraffic.Enable = client.Enable
+	clientTraffic.ManualDisabled = !client.Enable
 	clientTraffic.Up = 0
 	clientTraffic.Down = 0
 	clientTraffic.Reset = client.Reset
@@ -2018,7 +2019,7 @@ func (s *InboundService) AddClientStat(tx *gorm.DB, inboundId int, client *model
 	// 用 upsert 保证幂等；已存在时只刷新限额/到期/重置，不清零流量。
 	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "inbound_id"}, {Name: "email"}},
-		DoUpdates: clause.AssignmentColumns([]string{"total", "expiry_time", "reset", "enable"}),
+		DoUpdates: clause.AssignmentColumns([]string{"total", "expiry_time", "reset", "enable", "manual_disabled"}),
 	}).Create(&clientTraffic).Error
 }
 
@@ -2027,8 +2028,9 @@ func (s *InboundService) UpdateClientStat(tx *gorm.DB, inboundId int, email stri
 	result := tx.Model(xray.ClientTraffic{}).
 		Where("inbound_id = ? AND email = ?", inboundId, email).
 		Updates(map[string]any{
-			"enable":      client.Enable,
-			"email":       client.Email,
+			"enable":          client.Enable,
+			"manual_disabled": !client.Enable,
+			"email":           client.Email,
 			"total":       client.TotalGB,
 			"expiry_time": client.ExpiryTime,
 			"reset":       client.Reset,
@@ -2634,6 +2636,7 @@ func (s *InboundService) ResetClientTraffic(id int, clientEmail string) (bool, e
 	traffic.Up = 0
 	traffic.Down = 0
 	traffic.Enable = true
+	traffic.ManualDisabled = false
 
 	db := database.GetDB()
 	tx := db.Begin()
@@ -2681,7 +2684,15 @@ func (s *InboundService) ResetAllClientTraffics(id int) error {
 	tx := db.Begin()
 	if err := tx.Model(xray.ClientTraffic{}).
 		Where(whereText, id).
-		Updates(map[string]any{"enable": true, "up": 0, "down": 0}).Error; err != nil {
+		Updates(map[string]any{"up": 0, "down": 0}).Error; err != nil {
+		tx.Rollback()
+		return err
+	}
+	// apex86: a bulk reset must not resurrect manually disabled clients.
+	if err := tx.Model(xray.ClientTraffic{}).
+		Where(whereText, id).
+		Where("IFNULL(manual_disabled, 0) = 0").
+		Update("enable", true).Error; err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -2739,6 +2750,7 @@ func (s *InboundService) ResetAllClientTrafficsSkipExpired() error {
 	if err := tx.Model(xray.ClientTraffic{}).
 		Where("inbound_id > ?", 0).
 		Where("expiry_time = 0 OR expiry_time > ?", now).
+		Where("IFNULL(manual_disabled, 0) = 0").
 		Update("enable", true).Error; err != nil {
 		tx.Rollback()
 		return err
@@ -2909,18 +2921,25 @@ func resetSingleClientRow(tx *gorm.DB, traffic xray.ClientTraffic, now int64) (b
 	if traffic.ExpiryTime > 0 && traffic.ExpiryTime <= now {
 		return false, nil
 	}
+	updates := map[string]any{"up": 0, "down": 0}
+	if !traffic.ManualDisabled {
+		updates["enable"] = true
+	}
 	if err := tx.Model(xray.ClientTraffic{}).
 		Where("inbound_id = ? AND email = ?", traffic.InboundId, traffic.Email).
 		Where("expiry_time = 0 OR expiry_time > ?", now).
-		Updates(map[string]any{"enable": true, "up": 0, "down": 0}).Error; err != nil {
+		Updates(updates).Error; err != nil {
 		return false, err
 	}
 	if err := subtractFromInbound(tx, traffic.InboundId, traffic.Up, traffic.Down); err != nil {
 		return false, err
 	}
 	// apex71: reset re-enables the traffic row; sync the settings toggle.
-	if err := syncClientEnableInSettings(tx, traffic.InboundId, traffic.Email, true); err != nil {
-		logger.Warning("apex71: sync settings enable=true on reset failed:", traffic.Email, err)
+	// apex86: manually disabled clients stay disabled (toggle untouched).
+	if !traffic.ManualDisabled {
+		if err := syncClientEnableInSettings(tx, traffic.InboundId, traffic.Email, true); err != nil {
+			logger.Warning("apex71: sync settings enable=true on reset failed:", traffic.Email, err)
+		}
 	}
 	return true, nil
 }
@@ -3423,6 +3442,7 @@ func (s *InboundService) MigrationRequirements() {
 	}{
 		{"monthly_reset", "ALTER TABLE client_traffics ADD COLUMN monthly_reset numeric DEFAULT 0"},
 		{"monthly_reset_last_date", "ALTER TABLE client_traffics ADD COLUMN monthly_reset_last_date text"},
+		{"manual_disabled", "ALTER TABLE client_traffics ADD COLUMN manual_disabled numeric DEFAULT 0"},
 	} {
 		var n int64
 		if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('client_traffics') WHERE name = ?", col.name).Scan(&n).Error; err == nil && n == 0 {
@@ -3430,6 +3450,26 @@ func (s *InboundService) MigrationRequirements() {
 				logger.Warning("v57-monthly: add column failed:", col.name, err)
 			}
 		}
+	}
+	// apex86 stock backfill: a client disabled in BOTH settings and
+	// client_traffics, not over its total and not expired, can only
+	// have been switched off manually (auto-disable requires over
+	// total or expiry; guard daily-disable leaves settings enable
+	// true). Mark it manual so resets stop resurrecting it. Idempotent.
+	nowMs := time.Now().Unix() * 1000
+	if err := db.Exec(`
+		UPDATE client_traffics SET manual_disabled = 1
+		WHERE IFNULL(manual_disabled, 0) = 0 AND enable = 0
+		  AND (total = 0 OR up + down < total)
+		  AND (expiry_time = 0 OR expiry_time > ?)
+		  AND EXISTS (
+		    SELECT 1 FROM inbounds,
+		      JSON_EACH(JSON_EXTRACT(inbounds.settings, '$.clients')) AS client
+		    WHERE inbounds.id = client_traffics.inbound_id
+		      AND JSON_EXTRACT(client.value, '$.email') = client_traffics.email
+		      AND JSON_EXTRACT(client.value, '$.enable') = 0
+		  )`, nowMs).Error; err != nil {
+		logger.Warning("apex86: manual_disabled backfill failed:", err)
 	}
 	tx := db.Begin()
 	var err error
